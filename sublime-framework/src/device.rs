@@ -4,10 +4,22 @@ use crate::DeviceError;
 /// needs, mirroring the hardcoded flags `renderer.rs`'s `GpuBuffer` used to pass directly.
 pub(crate) fn buffer_usage_flags(usage: BufferUsage) -> ash::vk::BufferUsageFlags {
     let base = match usage {
-        BufferUsage::Vertex => ash::vk::BufferUsageFlags::VERTEX_BUFFER,
+        // SHADER_DEVICE_ADDRESS: the mesh-shader path (`meshlet.slang`) reads
+        // the shared vertex buffer through a raw `Vertex*` BDA pointer rather
+        // than fixed-function vertex input, the same convention `geometry.slang`
+        // already uses for `FrameUniforms`/`Material`.
+        BufferUsage::Vertex => {
+            ash::vk::BufferUsageFlags::VERTEX_BUFFER
+                | ash::vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+        }
         BufferUsage::Index => ash::vk::BufferUsageFlags::INDEX_BUFFER,
         BufferUsage::Uniform => ash::vk::BufferUsageFlags::UNIFORM_BUFFER,
-        BufferUsage::Storage => ash::vk::BufferUsageFlags::STORAGE_BUFFER,
+        // SHADER_DEVICE_ADDRESS: the three meshlet buffers (`GpuContext`) are
+        // read via BDA pointers from `meshlet.slang`, not descriptor bindings.
+        BufferUsage::Storage => {
+            ash::vk::BufferUsageFlags::STORAGE_BUFFER
+                | ash::vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+        }
         BufferUsage::Staging => ash::vk::BufferUsageFlags::TRANSFER_SRC,
         BufferUsage::Indirect => ash::vk::BufferUsageFlags::INDIRECT_BUFFER,
     };

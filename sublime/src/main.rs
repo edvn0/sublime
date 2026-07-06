@@ -71,6 +71,16 @@ const CITY_HALF_SIZE_METERS: f32 = CITY_SIZE_METERS / 2.0;
 const GROUND_THICKNESS_METERS: f32 = 0.5;
 const GROUND_ALBEDO: [f32; 3] = [0.25, 0.42, 0.2];
 
+/// Demo entity proving out the mesh-shader path (`VK_EXT_mesh_shader`,
+/// additive to the classic pipeline above): one cube drawn via
+/// `register_meshlet_mesh`/`Scene::add_meshlet_mesh` instead of
+/// `register_static_mesh`/`Scene::add_mesh`, given a saturated, distinct
+/// color specifically so it's unmistakable in a screenshot if anything about
+/// the meshlet path (indexing, transform, lighting) diverges from the
+/// classic cubes around it.
+const MESHLET_DEMO_ALBEDO: [f32; 3] = [0.85, 0.1, 0.75];
+const MESHLET_DEMO_POSITION: Vec3 = Vec3::new(5.0, 1.0, 0.0);
+
 /// Fixed seed so the generated city layout is reproducible between runs.
 const CITY_RNG_SEED: u64 = 0x5EED_CA75_C170_0001;
 
@@ -518,6 +528,13 @@ impl ApplicationHandler for App {
                 DEFAULT_MATERIAL_INDEX,
             );
 
+            let meshlet_cube_mesh = device.register_meshlet_mesh(
+                "meshlet-cube",
+                &cube_vertices,
+                &cube_indices,
+                DEFAULT_MATERIAL_INDEX,
+            );
+
             let (capsule_vertices, capsule_indices) =
                 capsule(PLAYER_CAPSULE_RADIUS, PLAYER_CAPSULE_CYLINDER_HEIGHT);
             let capsule_mesh = device.register_static_mesh(
@@ -555,6 +572,13 @@ impl ApplicationHandler for App {
                     )
                 })
                 .collect();
+            let meshlet_demo_material = device.register_material(
+                "meshlet-demo",
+                Material {
+                    albedo: MESHLET_DEMO_ALBEDO,
+                    ..Material::default()
+                },
+            );
             self.device = Some(device);
 
             let ground_transform = Mat4::from_translation(Vec3::new(
@@ -570,6 +594,15 @@ impl ApplicationHandler for App {
             self.scene
                 .world
                 .insert_one(ground_entity, MaterialOverride(ground_material))
+                .expect("entity was just spawned");
+
+            let meshlet_demo_transform = Mat4::from_translation(MESHLET_DEMO_POSITION);
+            let meshlet_demo_entity = self
+                .scene
+                .add_meshlet_mesh(meshlet_demo_transform, meshlet_cube_mesh);
+            self.scene
+                .world
+                .insert_one(meshlet_demo_entity, MaterialOverride(meshlet_demo_material))
                 .expect("entity was just spawned");
 
             let mut rng = Rng::new(CITY_RNG_SEED);

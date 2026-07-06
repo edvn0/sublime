@@ -8,10 +8,14 @@
 // constructor fills rows, so transposing recovers the original columns).
 //
 // Per-frame globals live in a `FrameUniforms` buffer (one slice per frame in
-// flight, written from the CPU each frame), and materials live in a parallel
-// `Material` array buffer; both are reached through raw buffer-device-address
-// pointers carried in `PushConstants`, so growing either buffer never needs a
-// push-constant-size bump.
+// flight, written from the CPU each frame), materials live in a parallel
+// `Material` array buffer, and per-instance data (model transform + resolved
+// material index) lives in a third array buffer — all three reached through
+// raw buffer-device-address pointers carried in `PushConstants`, so growing
+// any of them never needs a push-constant-size bump. There's no per-instance
+// vertex-attribute binding at all; `vertexMain` indexes `pc.instances`
+// directly using the absolute instance index (see below), the same
+// convention `meshlet.slang` uses for its own per-draw instance data.
 
 struct FrameUniforms
 {
@@ -30,10 +34,23 @@ struct Material
     float shininess;
 };
 
+// Matches `vertex.rs::InstanceData`'s tight, no-padding layout exactly: model
+// matrix compressed to its top 3 rows per column (dropping the bottom row,
+// always (0,0,0,1) for an affine transform) plus the resolved material index.
+struct InstanceData
+{
+    float3 modelCol0;
+    float3 modelCol1;
+    float3 modelCol2;
+    float3 modelCol3;
+    uint materialIndex;
+};
+
 struct PushConstants
 {
     FrameUniforms* frame;
     Material* materials;
+    InstanceData* instances;
 };
 
 [[vk::push_constant]]
@@ -43,16 +60,6 @@ struct VertexInput
 {
     float3 position : POSITION;
     float3 normal : NORMAL;
-    // Instance model matrix compressed to its top 3 rows (dropping the bottom
-    // row, always (0,0,0,1) for an affine transform); reconstructed below.
-    float3 modelCol0 : MODEL0;
-    float3 modelCol1 : MODEL1;
-    float3 modelCol2 : MODEL2;
-    float3 modelCol3 : MODEL3;
-    // Resolved per-instance material index (per-instance override, or the
-    // mesh's default material otherwise); constant across a triangle, so no
-    // interpolation is meaningful.
-    uint materialIndex : MATERIAL;
 };
 
 struct VertexOutput
@@ -64,20 +71,35 @@ struct VertexOutput
 };
 
 [shader("vertex")]
-VertexOutput vertexMain(VertexInput input)
+VertexOutput vertexMain(
+    VertexInput input,
+    uint instanceID: SV_InstanceID,
+    // SV_InstanceID is zero-based *per draw call* (same HLSL contract that
+    // requires subtracting gl_BaseVertex for SV_VertexID — see the
+    // `shader_draw_parameters` note in `vk_device.rs`), but every
+    // `DrawIndexedIndirectCommand` in the frame's multi-draw-indirect batch
+    // shares this one push constant, so `pc.instances` is one flat array
+    // covering every draw. Recovering the absolute index needs the raw
+    // BaseInstance builtin too (from the same `shader_draw_parameters`
+    // feature); Slang exposes it via the `SV_StartInstanceLocation` semantic
+    // (confirmed against Slang's own GLSL-compat module, which maps it to
+    // `gl_BaseInstance`) rather than a `[[vk::builtin]]` attribute.
+    int baseInstance: SV_StartInstanceLocation)
 {
+    InstanceData instance = pc.instances[uint(baseInstance) + instanceID];
+
     float4x4 model = transpose(float4x4(
-        float4(input.modelCol0, 0.0),
-        float4(input.modelCol1, 0.0),
-        float4(input.modelCol2, 0.0),
-        float4(input.modelCol3, 1.0)));
+        float4(instance.modelCol0, 0.0),
+        float4(instance.modelCol1, 0.0),
+        float4(instance.modelCol2, 0.0),
+        float4(instance.modelCol3, 1.0)));
     float4 worldPosition = mul(model, float4(input.position, 1.0));
 
     VertexOutput output;
     output.clipPosition = mul(pc.frame.viewProj, worldPosition);
     output.worldPosition = worldPosition.xyz;
     output.worldNormal = mul((float3x3)model, input.normal);
-    output.materialIndex = input.materialIndex;
+    output.materialIndex = instance.materialIndex;
     return output;
 }
 

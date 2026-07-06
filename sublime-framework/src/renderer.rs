@@ -5,11 +5,12 @@ use shader_slang::Downcast;
 use vk_mem::Alloc;
 
 use crate::camera::Camera;
-use crate::device::GPUDevice;
+use crate::device::{BufferHandle, BufferRecord, BufferTag, GPUDevice};
+use crate::object_pool::Pool;
 use crate::device_error::DeviceError;
 use crate::material::Material;
-use crate::mesh::StaticMesh;
-use crate::scene::{MaterialOverride, Mesh, Scene, Transform};
+use crate::mesh::{MeshletStaticMesh, StaticMesh};
+use crate::scene::{MaterialOverride, Mesh, MeshletDraw, Scene, Transform};
 use crate::swapchain::{AcquiredFrame, MAX_FRAMES_IN_FLIGHT};
 use crate::vertex::{InstanceData, Vertex};
 use crate::vk_device::VulkanDevice;
@@ -18,6 +19,8 @@ const SHADER_SEARCH_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders");
 const SHADER_MODULE_NAME: &str = "geometry";
 const VERTEX_ENTRY_POINT: &str = "vertexMain";
 const FRAGMENT_ENTRY_POINT: &str = "fragmentMain";
+const MESHLET_MODULE_NAME: &str = "meshlet";
+const MESH_ENTRY_POINT: &str = "meshMain";
 /// Slang's default SPIR-V codegen renames every entry point to `main`
 /// regardless of its Slang-side name (`vulkan_use_entry_point_name` would
 /// preserve the original name, but isn't enabled here), so both pipeline
@@ -49,18 +52,77 @@ const MAX_INSTANCES: usize = 4096;
 const MAX_MESH_DRAWS: usize = 64;
 /// Upper bound on registered materials; sizes the per-frame material buffer.
 const MAX_MATERIALS: usize = 256;
-/// The push constant is two buffer device addresses (pointers): the current
-/// frame's `FrameUniforms` slice and the material buffer; all other per-frame
-/// data lives in those buffers instead.
-const PUSH_CONSTANT_SIZE: u32 = 2 * std::mem::size_of::<vk::DeviceAddress>() as u32;
+/// The push constant is three buffer device addresses (pointers): the current
+/// frame's `FrameUniforms` slice, the material buffer, and the instance
+/// buffer; all other per-frame data lives in those buffers instead. There is
+/// no per-instance vertex-attribute binding — `vertexMain` indexes the
+/// instance buffer directly (see `geometry.slang`).
+const PUSH_CONSTANT_SIZE: u32 = 3 * std::mem::size_of::<vk::DeviceAddress>() as u32;
 
-/// Mirrors the `PushConstants` struct in `geometry.slang`: two buffer device
-/// addresses, `frame` then `materials`, in that order.
+/// Mirrors the `PushConstants` struct in `geometry.slang`: three buffer
+/// device addresses, `frame`, `materials`, then `instances`, in that order.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct PushConstants {
     frame: vk::DeviceAddress,
     materials: vk::DeviceAddress,
+    instances: vk::DeviceAddress,
+}
+
+/// Upper bound on `MeshletMesh` instances drawn per frame; sizes the
+/// per-frame meshlet-instance buffer. Each is a separate, non-indirect
+/// `cmd_draw_mesh_tasks` call (see the "out of scope" note on batching in
+/// `CLAUDE.md`).
+const MAX_MESHLET_DRAWS: usize = 64;
+/// The meshlet pipeline's push constant is seven buffer device addresses
+/// (pointers): `frame`, `materials`, `vertices`, `meshlets`,
+/// `meshlet_vertices`, `meshlet_triangles`, `instance` — mirroring
+/// `meshlet.slang`'s `PushConstants` exactly. All per-draw data (model
+/// transform, material index, meshlet base) lives behind the `instance`
+/// pointer instead of being packed into the push constant directly, so it
+/// isn't subject to constant-buffer vector-packing rules.
+const MESHLET_PUSH_CONSTANT_SIZE: u32 = 7 * std::mem::size_of::<vk::DeviceAddress>() as u32;
+
+/// Mirrors `meshlet.slang`'s `PushConstants`: seven buffer device addresses,
+/// in declaration order.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MeshletPushConstants {
+    frame: vk::DeviceAddress,
+    materials: vk::DeviceAddress,
+    vertices: vk::DeviceAddress,
+    meshlets: vk::DeviceAddress,
+    meshlet_vertices: vk::DeviceAddress,
+    meshlet_triangles: vk::DeviceAddress,
+    instance: vk::DeviceAddress,
+}
+
+/// Mirrors `meshlet.slang`'s `MeshletInstance`, reached through the push
+/// constant's `instance` pointer. Compressed the same way `InstanceData` is
+/// for the classic pipeline: each of the 4 model-matrix columns keeps only
+/// its top 3 elements (the dropped bottom row is always `(0, 0, 0, 1)` for an
+/// affine transform). Tightly packed (no cbuffer vector padding), matching
+/// every other BDA-dereferenced struct in this codebase.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MeshletInstance {
+    columns: [[f32; 3]; 4],
+    material_index: u32,
+    meshlet_base: u32,
+}
+
+impl MeshletInstance {
+    /// # Panics
+    /// In debug builds, panics if `model` isn't affine — see
+    /// `InstanceData::from_model`, which this mirrors.
+    fn from_model(model: glam::Mat4, material_index: u32, meshlet_base: u32) -> Self {
+        let instance = InstanceData::from_model(model, material_index);
+        Self {
+            columns: instance.columns,
+            material_index,
+            meshlet_base,
+        }
+    }
 }
 
 /// Mirrors `FrameUniforms` in `geometry.slang`, accessed there through a raw
@@ -232,7 +294,11 @@ pub struct Renderer {
     capture_requested: bool,
     pending_capture: Option<PendingCapture>,
 
+    // Backing storage for `InstanceData`, one per frame in flight; the shader
+    // reaches these through a buffer-device-address pointer passed as part of
+    // the push constant (see `instance_addresses`), not a vertex-attribute binding.
     instance_buffers: Vec<GpuBuffer>,
+    instance_addresses: Vec<vk::DeviceAddress>,
     indirect_buffers: Vec<GpuBuffer>,
     // Backing storage for `FrameUniforms`, one per frame in flight; the shader
     // reaches these through a buffer-device-address pointer passed as part of
@@ -244,6 +310,16 @@ pub struct Renderer {
     // buffer-device-address pointer (see `material_addresses`).
     material_buffers: Vec<GpuBuffer>,
     material_addresses: Vec<vk::DeviceAddress>,
+
+    // `None` when the physical device lacks `VK_EXT_mesh_shader`.
+    meshlet_pipeline_layout: Option<vk::PipelineLayout>,
+    meshlet_pipeline: Option<vk::Pipeline>,
+    // Backing storage for one `MeshletInstance` per `MeshletMesh` drawn this
+    // frame, one buffer per frame in flight; each instance is reached through
+    // a buffer-device-address pointer computed by offsetting
+    // `meshlet_instance_addresses[frame_index]` (see `Renderer::render`).
+    meshlet_instance_buffers: Vec<GpuBuffer>,
+    meshlet_instance_addresses: Vec<vk::DeviceAddress>,
 }
 
 impl Renderer {
@@ -296,19 +372,58 @@ impl Renderer {
             color_format,
         )?;
 
+        // The meshlet pipeline is additive and optional: skip it entirely
+        // when the extension is unsupported, leaving both fields `None`
+        // (see `Renderer::render`, which no-ops `MeshletDraw` draws in that case).
+        let (meshlet_pipeline_layout, meshlet_pipeline) =
+            if ctx.mesh_shader().is_some() {
+                let (mesh_spirv, meshlet_fragment_spirv) =
+                    compile_shaders_with_capabilities(
+                        MESHLET_MODULE_NAME,
+                        MESH_ENTRY_POINT,
+                        FRAGMENT_ENTRY_POINT,
+                        &["spirv_1_4", "SPV_EXT_mesh_shader"],
+                    )?;
+                let layout = create_meshlet_pipeline_layout(device)?;
+                let pipeline = create_meshlet_pipeline(
+                    device,
+                    layout,
+                    &mesh_spirv,
+                    &meshlet_fragment_spirv,
+                    HDR_FORMAT,
+                    sample_count,
+                    rasterization_samples_dynamic,
+                )?;
+                (Some(layout), Some(pipeline))
+            } else {
+                (None, None)
+            };
+
         let mut instance_buffers = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut instance_addresses = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         let mut indirect_buffers = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         let mut frame_uniform_buffers = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         let mut frame_uniform_addresses = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         let mut material_buffers = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         let mut material_addresses = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut meshlet_instance_buffers = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut meshlet_instance_addresses = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         for _ in 0..MAX_FRAMES_IN_FLIGHT {
-            instance_buffers.push(GpuBuffer::create(
+            // Storage buffer, not a vertex buffer: `vertexMain` indexes this
+            // directly via a buffer-device-address pointer (see
+            // `geometry.slang`'s `PushConstants::instances`) rather than
+            // through a per-instance vertex-attribute binding.
+            let instance_buffer = GpuBuffer::create(
                 allocator,
                 (MAX_INSTANCES * std::mem::size_of::<InstanceData>()) as vk::DeviceSize,
-                vk::BufferUsageFlags::VERTEX_BUFFER,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
                 true,
-            )?);
+            )?;
+            let instance_address_info =
+                vk::BufferDeviceAddressInfo::default().buffer(instance_buffer.buffer);
+            instance_addresses.push(unsafe { device.get_buffer_device_address(&instance_address_info) });
+            instance_buffers.push(instance_buffer);
+
             indirect_buffers.push(GpuBuffer::create(
                 allocator,
                 (MAX_MESH_DRAWS * std::mem::size_of::<vk::DrawIndexedIndirectCommand>())
@@ -337,6 +452,18 @@ impl Renderer {
                 vk::BufferDeviceAddressInfo::default().buffer(material_buffer.buffer);
             material_addresses.push(unsafe { device.get_buffer_device_address(&material_address_info) });
             material_buffers.push(material_buffer);
+
+            let meshlet_instance_buffer = GpuBuffer::create(
+                allocator,
+                (MAX_MESHLET_DRAWS * std::mem::size_of::<MeshletInstance>()) as vk::DeviceSize,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                true,
+            )?;
+            let meshlet_instance_address_info =
+                vk::BufferDeviceAddressInfo::default().buffer(meshlet_instance_buffer.buffer);
+            meshlet_instance_addresses
+                .push(unsafe { device.get_buffer_device_address(&meshlet_instance_address_info) });
+            meshlet_instance_buffers.push(meshlet_instance_buffer);
         }
 
         Ok(Self {
@@ -367,11 +494,16 @@ impl Renderer {
             capture_requested: false,
             pending_capture: None,
             instance_buffers,
+            instance_addresses,
             indirect_buffers,
             frame_uniform_buffers,
             frame_uniform_addresses,
             material_buffers,
             material_addresses,
+            meshlet_pipeline_layout,
+            meshlet_pipeline,
+            meshlet_instance_buffers,
+            meshlet_instance_addresses,
         })
     }
 
@@ -506,6 +638,33 @@ impl Renderer {
             });
         }
 
+        // Gathered independently of the classic `Mesh` query above: each
+        // `MeshletMesh` becomes its own non-indirect `cmd_draw_mesh_tasks`
+        // call (see the batching note on `MAX_MESHLET_DRAWS`), so there's no
+        // grouping step to mirror the classic path's `groups` map.
+        let mut meshlet_instances: Vec<MeshletInstance> = Vec::new();
+        let mut meshlet_draws: Vec<MeshletStaticMesh> = Vec::new();
+        if self.meshlet_pipeline.is_some() {
+            'meshlet_gather: for (transform, mesh, material_override) in scene
+                .world
+                .query::<(&Transform, &MeshletDraw, Option<&MaterialOverride>)>()
+                .iter()
+            {
+                if meshlet_instances.len() >= MAX_MESHLET_DRAWS {
+                    break 'meshlet_gather;
+                }
+                let material_index = material_override
+                    .map(|override_| override_.0)
+                    .unwrap_or(mesh.0.material_index);
+                meshlet_instances.push(MeshletInstance::from_model(
+                    transform.0,
+                    material_index,
+                    mesh.0.meshlet_offset,
+                ));
+                meshlet_draws.push(mesh.0);
+            }
+        }
+
         let aspect = extent.width as f32 / extent.height.max(1) as f32;
         let view_proj = camera.view_proj(aspect);
         let frame_uniforms = FrameUniforms {
@@ -526,6 +685,10 @@ impl Renderer {
             self.frame_uniform_buffers[frame.frame_index].write(bytemuck::bytes_of(&frame_uniforms));
             self.material_buffers[frame.frame_index]
                 .write(bytemuck::cast_slice(&materials[..material_count]));
+            if !meshlet_instances.is_empty() {
+                self.meshlet_instance_buffers[frame.frame_index]
+                    .write(bytemuck::cast_slice(&meshlet_instances));
+            }
         }
 
         unsafe {
@@ -605,14 +768,21 @@ impl Renderer {
                 ]),
             );
 
+            // Split into two dynamic-rendering instances (classic, then
+            // meshlet) rather than one shared pass: on this project's Intel
+            // Arc test hardware, binding a mesh-shader pipeline in the same
+            // render pass instance as the preceding classic (vertex-input)
+            // pipeline corrupted the entire frame (silently — no validation
+            // error), while the same two draws in separate `cmd_begin_rendering`/
+            // `cmd_end_rendering` scopes render correctly. The classic pass
+            // now `STORE`s (instead of discarding) its MSAA color/depth so
+            // the meshlet pass can `LOAD` them and finish the MSAA resolve
+            // into `hdr_resolve_view` itself, whether or not it draws anything.
             let color_attachment = vk::RenderingAttachmentInfo::default()
                 .image_view(self.msaa_color_view)
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .resolve_mode(vk::ResolveModeFlags::AVERAGE)
-                .resolve_image_view(self.hdr_resolve_view)
-                .resolve_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .store_op(vk::AttachmentStoreOp::STORE)
                 .clear_value(vk::ClearValue {
                     color: vk::ClearColorValue {
                         float32: CLEAR_COLOR,
@@ -622,7 +792,7 @@ impl Renderer {
                 .image_view(self.depth_view)
                 .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .store_op(vk::AttachmentStoreOp::STORE)
                 .clear_value(vk::ClearValue {
                     depth_stencil: vk::ClearDepthStencilValue {
                         depth: CLEAR_DEPTH,
@@ -688,6 +858,7 @@ impl Renderer {
             let push_constants = PushConstants {
                 frame: self.frame_uniform_addresses[frame.frame_index],
                 materials: self.material_addresses[frame.frame_index],
+                instances: self.instance_addresses[frame.frame_index],
             };
             device.cmd_push_constants(
                 command_buffer,
@@ -711,12 +882,10 @@ impl Renderer {
                 .native
                 .0;
 
-            device.cmd_bind_vertex_buffers(
-                command_buffer,
-                0,
-                &[static_vertex_buffer, self.instance_buffers[frame.frame_index].buffer],
-                &[0, 0],
-            );
+            // No instance vertex buffer bound at binding 1: `vertexMain`
+            // reaches `InstanceData` via the `instances` push-constant
+            // pointer above, indexed by `SV_InstanceID` + `BaseInstance`.
+            device.cmd_bind_vertex_buffers(command_buffer, 0, &[static_vertex_buffer], &[0]);
             device.cmd_bind_index_buffer(command_buffer, static_index_buffer, 0, vk::IndexType::UINT16);
 
             if !indirect_commands.is_empty() {
@@ -727,6 +896,148 @@ impl Renderer {
                     indirect_commands.len() as u32,
                     std::mem::size_of::<vk::DrawIndexedIndirectCommand>() as u32,
                 );
+            }
+
+            device.cmd_end_rendering(command_buffer);
+
+            // Same-layout barrier ordering the classic pass's writes before
+            // the meshlet pass's LOAD below: separate dynamic-rendering
+            // instances don't imply this ordering on their own (unlike
+            // subpasses within one legacy render pass), so without it the
+            // second instance's LOAD_OP_LOAD would race the first instance's
+            // STORE.
+            let msaa_color_write_barrier = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .dst_access_mask(
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::COLOR_ATTACHMENT_READ,
+                )
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .image(self.msaa_color_image)
+                .subresource_range(color_subresource_range());
+            let depth_write_barrier = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                )
+                .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+                )
+                .old_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .image(self.depth_image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            device.cmd_pipeline_barrier2(
+                command_buffer,
+                &vk::DependencyInfo::default()
+                    .image_memory_barriers(&[msaa_color_write_barrier, depth_write_barrier]),
+            );
+
+            // Second render pass instance: see the comment on `color_attachment`
+            // above for why the meshlet draw can't share the classic pass's
+            // instance. `LOAD` (not `CLEAR`) preserves the classic pass's
+            // contents; the MSAA resolve into `hdr_resolve_view` — needed by
+            // the tonemap pass below regardless of whether anything meshlet-
+            // shaded is drawn this frame — happens here instead.
+            let meshlet_color_attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(self.msaa_color_view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .resolve_mode(vk::ResolveModeFlags::AVERAGE)
+                .resolve_image_view(self.hdr_resolve_view)
+                .resolve_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::DONT_CARE);
+            let meshlet_depth_attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(self.depth_view)
+                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::DONT_CARE);
+            let meshlet_rendering_info = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                })
+                .layer_count(1)
+                .color_attachments(std::slice::from_ref(&meshlet_color_attachment))
+                .depth_attachment(&meshlet_depth_attachment);
+            device.cmd_begin_rendering(command_buffer, &meshlet_rendering_info);
+
+            if let (Some(meshlet_pipeline), Some(meshlet_pipeline_layout)) =
+                (self.meshlet_pipeline, self.meshlet_pipeline_layout)
+            {
+                if !meshlet_draws.is_empty() {
+                    let mesh_shader = ctx
+                        .mesh_shader()
+                        .expect("meshlet_pipeline is only Some when mesh_shader is supported");
+                    let buffer_pool = ctx.buffer_pool();
+                    let vertex_address =
+                        buffer_device_address(device, buffer_pool, gpu_context.vertex_buffer());
+                    let meshlet_address =
+                        buffer_device_address(device, buffer_pool, gpu_context.meshlet_buffer());
+                    let meshlet_vertex_address =
+                        buffer_device_address(device, buffer_pool, gpu_context.meshlet_vertex_buffer());
+                    let meshlet_triangle_address = buffer_device_address(
+                        device,
+                        buffer_pool,
+                        gpu_context.meshlet_triangle_buffer(),
+                    );
+                    let instance_stride = std::mem::size_of::<MeshletInstance>() as vk::DeviceAddress;
+                    let instance_base_address = self.meshlet_instance_addresses[frame.frame_index];
+
+                    device.cmd_bind_pipeline(
+                        command_buffer,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        meshlet_pipeline,
+                    );
+                    device.cmd_set_cull_mode(command_buffer, vk::CullModeFlags::BACK);
+                    device.cmd_set_front_face(command_buffer, vk::FrontFace::COUNTER_CLOCKWISE);
+                    device.cmd_set_depth_test_enable(command_buffer, true);
+                    device.cmd_set_depth_write_enable(command_buffer, true);
+                    device.cmd_set_depth_compare_op(command_buffer, vk::CompareOp::GREATER_OR_EQUAL);
+                    device.cmd_set_depth_bounds_test_enable(command_buffer, false);
+                    device.cmd_set_stencil_test_enable(command_buffer, false);
+                    device.cmd_set_depth_bias_enable(command_buffer, false);
+                    device.cmd_set_rasterizer_discard_enable(command_buffer, false);
+                    if let Some(ds3) = ctx.extended_dynamic_state3() {
+                        ds3.cmd_set_rasterization_samples(command_buffer, self.sample_count);
+                    }
+                    device.cmd_set_viewport(command_buffer, 0, std::slice::from_ref(&viewport));
+                    device.cmd_set_scissor(command_buffer, 0, std::slice::from_ref(&scissor));
+
+                    for (i, mesh) in meshlet_draws.iter().enumerate() {
+                        let push_constants = MeshletPushConstants {
+                            frame: self.frame_uniform_addresses[frame.frame_index],
+                            materials: self.material_addresses[frame.frame_index],
+                            vertices: vertex_address,
+                            meshlets: meshlet_address,
+                            meshlet_vertices: meshlet_vertex_address,
+                            meshlet_triangles: meshlet_triangle_address,
+                            instance: instance_base_address + i as vk::DeviceAddress * instance_stride,
+                        };
+                        device.cmd_push_constants(
+                            command_buffer,
+                            meshlet_pipeline_layout,
+                            vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            bytemuck::bytes_of(&push_constants),
+                        );
+                        mesh_shader.cmd_draw_mesh_tasks(command_buffer, mesh.meshlet_count, 1, 1);
+                    }
+                }
             }
 
             device.cmd_end_rendering(command_buffer);
@@ -901,6 +1212,16 @@ impl Renderer {
             for buffer in &mut self.material_buffers {
                 buffer.destroy(allocator);
             }
+            for buffer in &mut self.meshlet_instance_buffers {
+                buffer.destroy(allocator);
+            }
+
+            if let Some(pipeline) = self.meshlet_pipeline {
+                device.destroy_pipeline(pipeline, None);
+            }
+            if let Some(layout) = self.meshlet_pipeline_layout {
+                device.destroy_pipeline_layout(layout, None);
+            }
 
             device.destroy_image_view(self.depth_view, None);
             allocator.destroy_image(self.depth_image, &mut self.depth_allocation);
@@ -940,12 +1261,34 @@ fn compile_shaders(
     vertex_entry_point: &str,
     fragment_entry_point: &str,
 ) -> Result<(Vec<u8>, Vec<u8>), DeviceError> {
+    compile_shaders_with_capabilities(module_name, vertex_entry_point, fragment_entry_point, &[])
+}
+
+/// Like `compile_shaders`, but adds Slang capability atoms (e.g.
+/// `SPV_EXT_mesh_shader`) to the compile target — needed by
+/// `meshlet.slang`'s mesh-shader entry point, which the classic/tonemap
+/// modules don't require.
+fn compile_shaders_with_capabilities(
+    module_name: &str,
+    vertex_entry_point: &str,
+    fragment_entry_point: &str,
+    extra_capabilities: &[&str],
+) -> Result<(Vec<u8>, Vec<u8>), DeviceError> {
     let global_session = shader_slang::GlobalSession::new()
         .ok_or_else(|| DeviceError::ShaderCompilation("failed to create Slang global session; is the Slang compiler installed?".into()))?;
 
-    let session_options = shader_slang::CompilerOptions::default()
+    // Scalar layout so every struct reached through a buffer-device-address
+    // pointer (`FrameUniforms`, `Material`, `InstanceData`, ...) packs
+    // tightly with no padding — matching those structs' plain `repr(C)` Rust
+    // counterparts exactly. Requires the device's `scalarBlockLayout`
+    // feature (see `vk_device.rs`), which is core-mandatory as of Vulkan 1.2.
+    let mut session_options = shader_slang::CompilerOptions::default()
         .matrix_layout_row(true)
+        .glsl_force_scalar_layout(true)
         .optimization(shader_slang::OptimizationLevel::Default);
+    for capability in extra_capabilities {
+        session_options = session_options.capability(global_session.find_capability(capability));
+    }
 
     let target_desc = shader_slang::TargetDesc::default()
         .format(shader_slang::CompileTarget::Spirv)
@@ -1011,14 +1354,37 @@ fn session_desc_to_session<'a>(
         .ok_or_else(|| DeviceError::ShaderCompilation("failed to create Slang session".into()))
 }
 
-fn create_shader_module(device: &ash::Device, spirv_bytes: &[u8]) -> Result<vk::ShaderModule, DeviceError> {
+/// Reinterprets a SPIR-V blob as `u32` words, the form both `vk::ShaderModuleCreateInfo::code`
+/// and the inline `push_next` path in `create_meshlet_pipeline` require.
+fn spirv_to_words(spirv_bytes: &[u8]) -> Vec<u32> {
     debug_assert_eq!(spirv_bytes.len() % 4, 0, "SPIR-V blob is not u32-aligned");
-    let code: Vec<u32> = spirv_bytes
+    spirv_bytes
         .chunks_exact(4)
         .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
+        .collect()
+}
+
+fn create_shader_module(device: &ash::Device, spirv_bytes: &[u8]) -> Result<vk::ShaderModule, DeviceError> {
+    let code = spirv_to_words(spirv_bytes);
     let create_info = vk::ShaderModuleCreateInfo::default().code(&code);
     unsafe { device.create_shader_module(&create_info, None) }.map_err(DeviceError::PipelineCreation)
+}
+
+/// Resolves `handle`'s current buffer-device-address. Called once per frame
+/// (not cached) since `GpuContext`'s shared buffers can reallocate as meshes
+/// are registered, which would invalidate a stale address.
+fn buffer_device_address(
+    device: &ash::Device,
+    buffer_pool: &Pool<BufferRecord, BufferTag>,
+    handle: BufferHandle,
+) -> vk::DeviceAddress {
+    let buffer = buffer_pool
+        .get(handle)
+        .expect("GpuContext buffer handle is invalid")
+        .native
+        .0;
+    let address_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+    unsafe { device.get_buffer_device_address(&address_info) }
 }
 
 fn create_pipeline_layout(device: &ash::Device) -> Result<vk::PipelineLayout, DeviceError> {
@@ -1057,20 +1423,16 @@ fn create_pipeline(
     ];
 
     let vertex_binding_size = std::mem::size_of::<Vertex>() as u32;
-    let instance_binding_size = std::mem::size_of::<InstanceData>() as u32;
 
-    let bindings = [
-        vk::VertexInputBindingDescription {
-            binding: 0,
-            stride: vertex_binding_size,
-            input_rate: vk::VertexInputRate::VERTEX,
-        },
-        vk::VertexInputBindingDescription {
-            binding: 1,
-            stride: instance_binding_size,
-            input_rate: vk::VertexInputRate::INSTANCE,
-        },
-    ];
+    // Binding 0 only: position/normal. There's no per-instance
+    // vertex-attribute binding — `vertexMain` reads `InstanceData` through a
+    // buffer-device-address pointer instead (see `geometry.slang` and the
+    // `instance_buffers` doc comment on `Renderer`).
+    let bindings = [vk::VertexInputBindingDescription {
+        binding: 0,
+        stride: vertex_binding_size,
+        input_rate: vk::VertexInputRate::VERTEX,
+    }];
 
     let attributes = [
         vk::VertexInputAttributeDescription {
@@ -1084,36 +1446,6 @@ fn create_pipeline(
             binding: 0,
             format: vk::Format::R32G32B32_SFLOAT,
             offset: std::mem::size_of::<[f32; 3]>() as u32,
-        },
-        vk::VertexInputAttributeDescription {
-            location: 2,
-            binding: 1,
-            format: vk::Format::R32G32B32_SFLOAT,
-            offset: 0,
-        },
-        vk::VertexInputAttributeDescription {
-            location: 3,
-            binding: 1,
-            format: vk::Format::R32G32B32_SFLOAT,
-            offset: std::mem::size_of::<[f32; 3]>() as u32,
-        },
-        vk::VertexInputAttributeDescription {
-            location: 4,
-            binding: 1,
-            format: vk::Format::R32G32B32_SFLOAT,
-            offset: std::mem::size_of::<[f32; 6]>() as u32,
-        },
-        vk::VertexInputAttributeDescription {
-            location: 5,
-            binding: 1,
-            format: vk::Format::R32G32B32_SFLOAT,
-            offset: std::mem::size_of::<[f32; 9]>() as u32,
-        },
-        vk::VertexInputAttributeDescription {
-            location: 6,
-            binding: 1,
-            format: vk::Format::R32_UINT,
-            offset: std::mem::size_of::<[f32; 12]>() as u32,
         },
     ];
 
@@ -1199,6 +1531,128 @@ fn create_pipeline(
     .map_err(|(_, e)| DeviceError::PipelineCreation(e))?;
 
     Ok(pipelines[0])
+}
+
+fn create_meshlet_pipeline_layout(device: &ash::Device) -> Result<vk::PipelineLayout, DeviceError> {
+    let push_constant_range = vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT)
+        .offset(0)
+        .size(MESHLET_PUSH_CONSTANT_SIZE);
+
+    let create_info = vk::PipelineLayoutCreateInfo::default()
+        .push_constant_ranges(std::slice::from_ref(&push_constant_range));
+
+    unsafe { device.create_pipeline_layout(&create_info, None) }.map_err(DeviceError::PipelineCreation)
+}
+
+/// Builds the meshlet pipeline: mesh + fragment stages, no vertex input state
+/// (mesh shaders read geometry through buffer-device-address pointers, not
+/// fixed-function vertex input — see `meshlet.slang`). Like `create_pipeline`,
+/// builds standalone `vk::ShaderModule`s for each stage and destroys them
+/// once the pipeline owns their SPIR-V.
+fn create_meshlet_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    mesh_spirv: &[u8],
+    fragment_spirv: &[u8],
+    color_format: vk::Format,
+    sample_count: vk::SampleCountFlags,
+    rasterization_samples_dynamic: bool,
+) -> Result<vk::Pipeline, DeviceError> {
+    let entry_point_name = std::ffi::CString::new(SPIRV_ENTRY_POINT_NAME).unwrap();
+    let mesh_shader_module = create_shader_module(device, mesh_spirv)?;
+    let fragment_shader_module = create_shader_module(device, fragment_spirv)?;
+
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::MESH_EXT)
+            .module(mesh_shader_module)
+            .name(&entry_point_name),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fragment_shader_module)
+            .name(&entry_point_name),
+    ];
+
+    // No vertex_input_state / input_assembly_state: both are ignored by the
+    // driver when a graphics pipeline includes a mesh shader stage (topology
+    // and vertex fetch are the mesh shader's own responsibility instead).
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+
+    let rasterization_state = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::BACK)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+
+    let multisample_state =
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(sample_count);
+
+    let depth_stencil_state = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
+
+    let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA);
+    let color_blend_state = vk::PipelineColorBlendStateCreateInfo::default()
+        .attachments(std::slice::from_ref(&color_blend_attachment));
+
+    // Same dynamic-state set `Renderer::render` already establishes for the
+    // classic pipeline, minus PRIMITIVE_TOPOLOGY/PRIMITIVE_RESTART_ENABLE
+    // (both fixed-function vertex-input concepts that don't apply to mesh
+    // shaders), so binding this pipeline after the classic one leaves every
+    // shared dynamic state untouched.
+    let mut dynamic_states = vec![
+        vk::DynamicState::VIEWPORT,
+        vk::DynamicState::SCISSOR,
+        vk::DynamicState::CULL_MODE,
+        vk::DynamicState::FRONT_FACE,
+        vk::DynamicState::DEPTH_TEST_ENABLE,
+        vk::DynamicState::DEPTH_WRITE_ENABLE,
+        vk::DynamicState::DEPTH_COMPARE_OP,
+        vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE,
+        vk::DynamicState::STENCIL_TEST_ENABLE,
+        vk::DynamicState::DEPTH_BIAS_ENABLE,
+        vk::DynamicState::RASTERIZER_DISCARD_ENABLE,
+    ];
+    if rasterization_samples_dynamic {
+        dynamic_states.push(vk::DynamicState::RASTERIZATION_SAMPLES_EXT);
+    }
+    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+    let color_formats = [color_format];
+    let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&color_formats)
+        .depth_attachment_format(DEPTH_FORMAT);
+
+    let create_info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&rasterization_state)
+        .multisample_state(&multisample_state)
+        .depth_stencil_state(&depth_stencil_state)
+        .color_blend_state(&color_blend_state)
+        .dynamic_state(&dynamic_state)
+        .layout(layout)
+        .push_next(&mut rendering_info);
+
+    let pipelines = unsafe {
+        device.create_graphics_pipelines(vk::PipelineCache::null(), std::slice::from_ref(&create_info), None)
+    }
+    .map_err(|(_, e)| DeviceError::PipelineCreation(e));
+
+    // A `vk::ShaderModule` is only needed while building the pipeline (its
+    // SPIR-V is copied into the pipeline at creation time); destroying it
+    // right after, success or failure, needs no `Renderer` field to track it.
+    unsafe {
+        device.destroy_shader_module(mesh_shader_module, None);
+        device.destroy_shader_module(fragment_shader_module, None);
+    }
+
+    Ok(pipelines?[0])
 }
 
 /// Both targets below are `TRANSIENT_ATTACHMENT` with lazily-allocated memory

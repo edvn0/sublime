@@ -1,7 +1,7 @@
 use glam::Mat4;
 use hecs::DynamicBundle;
 
-use crate::mesh::StaticMesh;
+use crate::mesh::{MeshletStaticMesh, StaticMesh};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Transform(pub Mat4);
@@ -10,6 +10,14 @@ pub struct Transform(pub Mat4);
 /// `StaticMesh` is itself a small POD descriptor (buffer offsets + AABB).
 #[derive(Clone, Copy, Debug)]
 pub struct Mesh(pub StaticMesh);
+
+/// References the `MeshletStaticMesh` an entity should be drawn with via the
+/// mesh-shader path (`VK_EXT_mesh_shader`) — the additive counterpart to
+/// `Mesh`. An entity should carry one or the other, not both. Named
+/// `MeshletDraw` rather than `MeshletMesh` to avoid colliding with
+/// `crate::mesh::MeshletMesh` (the CPU-side `build_meshlets` result).
+#[derive(Clone, Copy, Debug)]
+pub struct MeshletDraw(pub MeshletStaticMesh);
 
 /// Optional per-entity material index that takes precedence over the mesh's
 /// own default material. Attach via `world.insert_one` on entities that need
@@ -34,6 +42,10 @@ impl Scene {
 
     pub fn add_mesh(&mut self, transform: Mat4, mesh: StaticMesh) -> hecs::Entity {
         self.world.spawn((Transform(transform), Mesh(mesh)))
+    }
+
+    pub fn add_meshlet_mesh(&mut self, transform: Mat4, mesh: MeshletStaticMesh) -> hecs::Entity {
+        self.world.spawn((Transform(transform), MeshletDraw(mesh)))
     }
 }
 

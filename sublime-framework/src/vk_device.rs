@@ -57,6 +57,9 @@ pub struct VulkanDevice {
     // pipeline's MSAA sample count with `cmd_set_rasterization_samples` instead of
     // baking it into the pipeline.
     extended_dynamic_state3: Option<ash::ext::extended_dynamic_state3::Device>,
+    // `Some` only when the physical device supports `VK_EXT_mesh_shader`, letting
+    // `Renderer` create the meshlet pipeline and issue `cmd_draw_mesh_tasks`.
+    mesh_shader: Option<ash::ext::mesh_shader::Device>,
 }
 
 /// Highest sample count both color and depth attachments can use together,
@@ -108,13 +111,15 @@ impl VulkanDevice {
         let (physical_device, graphics_queue_family) =
             Self::pick_physical_device(&instance, &surface_loader, surface)?;
 
-        let (device, supports_eds3) =
+        let (device, supports_eds3, supports_mesh_shader) =
             Self::create_logical_device(&instance, physical_device, graphics_queue_family)?;
         let graphics_queue = unsafe { device.get_device_queue(graphics_queue_family, 0) };
 
         let msaa_samples = max_usable_sample_count(&instance, physical_device);
         let extended_dynamic_state3 = supports_eds3
             .then(|| ash::ext::extended_dynamic_state3::Device::new(&instance, &device));
+        let mesh_shader = supports_mesh_shader
+            .then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
 
         let mut allocator_info =
             vk_mem::AllocatorCreateInfo::new(&instance, &device, physical_device);
@@ -241,6 +246,7 @@ impl VulkanDevice {
             gpu_context,
             msaa_samples,
             extended_dynamic_state3,
+            mesh_shader,
         })
     }
 
@@ -258,6 +264,12 @@ impl VulkanDevice {
     /// pipeline at creation time.
     pub fn extended_dynamic_state3(&self) -> Option<&ash::ext::extended_dynamic_state3::Device> {
         self.extended_dynamic_state3.as_ref()
+    }
+
+    /// `Some` when `VK_EXT_mesh_shader` is available, letting `Renderer` create
+    /// the meshlet pipeline and issue `cmd_draw_mesh_tasks`.
+    pub fn mesh_shader(&self) -> Option<&ash::ext::mesh_shader::Device> {
+        self.mesh_shader.as_ref()
     }
 
     /// Registers `name`'s geometry into the shared static vertex/index
@@ -720,13 +732,14 @@ impl VulkanDevice {
     }
 
     /// Returns the created device plus whether `VK_EXT_extended_dynamic_state3`
-    /// (with `rasterizationSamples`) was enabled, letting the caller decide
-    /// whether the pipeline can set MSAA sample count dynamically.
+    /// (with `rasterizationSamples`) and `VK_EXT_mesh_shader` were enabled,
+    /// letting the caller decide whether the pipeline can set MSAA sample
+    /// count dynamically / create the meshlet pipeline.
     fn create_logical_device(
         instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
         graphics_queue_family: u32,
-    ) -> Result<(ash::Device, bool), DeviceError> {
+    ) -> Result<(ash::Device, bool, bool), DeviceError> {
         let queue_priorities = [1.0f32];
         let queue_create_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(graphics_queue_family)
@@ -738,19 +751,32 @@ impl VulkanDevice {
         let supports_eds3 = supported_extensions.iter().any(|ext| {
             ext.extension_name_as_c_str() == Ok(ash::ext::extended_dynamic_state3::NAME)
         });
+        let supports_mesh_shader = supported_extensions
+            .iter()
+            .any(|ext| ext.extension_name_as_c_str() == Ok(ash::ext::mesh_shader::NAME));
 
         let mut device_extensions = vec![ash::khr::swapchain::NAME.as_ptr()];
         if supports_eds3 {
             device_extensions.push(ash::ext::extended_dynamic_state3::NAME.as_ptr());
+        }
+        if supports_mesh_shader {
+            device_extensions.push(ash::ext::mesh_shader::NAME.as_ptr());
         }
 
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true);
 
+        // scalar_block_layout: every struct reached through a
+        // buffer-device-address pointer (`FrameUniforms`, `InstanceData`,
+        // `MeshletInstance`, ...) is compiled with Slang's scalar/tightly-packed
+        // layout (see `compile_shaders_with_capabilities`'s `glsl_force_scalar_layout`),
+        // which back-to-back `float3` fields need — otherwise SPIR-V validation
+        // rejects them for "improperly straddling" a 16-byte vector boundary.
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
-            .descriptor_indexing(true);
+            .descriptor_indexing(true)
+            .scalar_block_layout(true);
 
         // shader_draw_parameters backs SPIR-V's DrawParameters capability,
         // which Slang's HLSL-style SV_VertexID codegen requires even for the
@@ -769,6 +795,12 @@ impl VulkanDevice {
         let mut eds3_features = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
             .extended_dynamic_state3_rasterization_samples(true);
 
+        // task_shader/amplification is left off for v1 — the meshlet path
+        // draws one workgroup per meshlet directly via cmd_draw_mesh_tasks,
+        // with no task-shader culling stage yet.
+        let mut mesh_shader_features =
+            vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true);
+
         let mut create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(std::slice::from_ref(&queue_create_info))
             .enabled_extension_names(&device_extensions)
@@ -779,10 +811,13 @@ impl VulkanDevice {
         if supports_eds3 {
             create_info = create_info.push_next(&mut eds3_features);
         }
+        if supports_mesh_shader {
+            create_info = create_info.push_next(&mut mesh_shader_features);
+        }
 
         let device = unsafe { instance.create_device(physical_device, &create_info, None) }
             .map_err(DeviceError::DeviceCreation)?;
-        Ok((device, supports_eds3))
+        Ok((device, supports_eds3, supports_mesh_shader))
     }
 
     fn create_command_objects(

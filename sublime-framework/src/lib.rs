@@ -30,7 +30,7 @@ pub use mesh::{
 };
 pub use renderer::{CapturedFrame, Renderer};
 pub use replay::{ReplayError, parse_replay_script};
-pub use scene::{MaterialOverride, Mesh, Scene, Transform};
+pub use scene::{MaterialOverride, Mesh, MeshletDraw, Scene, Transform};
 pub use signal::{Key, Modifiers, Signal, SignalMapper};
 pub use swapchain::{
     AcquireOutcome, AcquiredFrame, MAX_FRAMES_IN_FLIGHT, PresentOutcome, Swapchain,
