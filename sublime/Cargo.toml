@@ -1,0 +1,13 @@
+[package]
+name = "sublime"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ash = "0.38.0"
+env_logger = "0.11.11"
+glam = "0.33.2"
+hecs = "0.11.0"
+image = "0.25.6"
+sublime-framework = { path = "../sublime-framework" }
+winit = "0.30.13"
