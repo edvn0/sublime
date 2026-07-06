@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use ash::vk::CommandBuffer;
 use vk_mem::Alloc;
-use crate::{DeviceError, device::{BufferImpl, BufferRecord, BufferTag, ImageViewRecord, ImageViewTag, StorageImageViewTag}, gpu_context::GpuContext, material::Material, mesh::{Aabb, MeshletDescriptor, MeshletStaticMesh, StaticMesh, build_meshlets}, swapchain::{AcquiredFrame, MAX_FRAMES_IN_FLIGHT}, vertex::Vertex, vk_swapchain::VulkanSwapchain, GPUDevice, Pool};
-use crate::device::{BufferHandle, BufferProps, BufferUsage, ImageViewHandle, ImageViewProps, MemoryLocation, StorageImageViewHandle};
+use crate::{DeviceError, device::{BufferImpl, BufferRecord, BufferTag, ImageImpl, ImageRecord, ImageTag, ImageViewImpl, ImageViewKind, ImageViewRecord, ImageViewTag, StorageImageViewTag, CubeImageViewTag, SamplerTag, ComparisonSamplerTag}, gpu_context::GpuContext, material::Material, mesh::{Aabb, MeshletDescriptor, MeshletStaticMesh, StaticMesh, build_meshlets}, swapchain::{AcquiredFrame, MAX_FRAMES_IN_FLIGHT}, vertex::Vertex, vk_swapchain::VulkanSwapchain, GPUDevice, Pool};
+use crate::device::{BufferHandle, BufferProps, BufferUsage, ImageHandle, ImageProps, ImageViewHandle, ImageViewProps, MemoryLocation, StorageImageViewHandle, CubeImageViewHandle, SamplerHandle, ComparisonSamplerHandle};
+use crate::bindless::{BindlessCapacities, BindlessDescriptors, BindlessImagePool, BindlessSamplerPool};
 
 const CLEAR_COLOR: [f32; 4] = [0.02, 0.02, 0.05, 1.0];
 
@@ -47,8 +48,13 @@ pub struct VulkanDevice {
     command_buffers: Vec<vk::CommandBuffer>,
 
     buffers: crate::object_pool::Pool<BufferRecord, BufferTag>,
-    image_views: crate::object_pool::Pool<ImageViewRecord, ImageViewTag>,
-    storage_image_views: crate::object_pool::Pool<ImageViewRecord, StorageImageViewTag>,
+    images: crate::object_pool::Pool<ImageRecord, ImageTag>,
+    image_views: BindlessImagePool<ImageViewTag>,
+    storage_image_views: BindlessImagePool<StorageImageViewTag>,
+    cube_image_views: BindlessImagePool<CubeImageViewTag>,
+    samplers: BindlessSamplerPool<SamplerTag>,
+    comparison_samplers: BindlessSamplerPool<ComparisonSamplerTag>,
+    bindless: BindlessDescriptors,
     gpu_context: GpuContext,
 
     msaa_samples: vk::SampleCountFlags,
@@ -131,6 +137,16 @@ impl VulkanDevice {
 
         let (command_pool, command_buffers) =
             Self::create_command_objects(&device, graphics_queue_family)?;
+
+        let bindless = BindlessDescriptors::new(
+            &instance,
+            &device,
+            physical_device,
+            &allocator,
+            command_pool,
+            graphics_queue,
+            BindlessCapacities::default(),
+        )?;
 
         let mut buffers = crate::object_pool::Pool::new();
         let vertex_buffer = create_buffer_raw(
@@ -241,8 +257,13 @@ impl VulkanDevice {
             command_pool,
             command_buffers,
             buffers,
-            image_views: crate::object_pool::Pool::new(),
-            storage_image_views: crate::object_pool::Pool::new(),
+            images: crate::object_pool::Pool::new(),
+            image_views: BindlessImagePool::new(),
+            storage_image_views: BindlessImagePool::new(),
+            cube_image_views: BindlessImagePool::new(),
+            samplers: BindlessSamplerPool::new(),
+            comparison_samplers: BindlessSamplerPool::new(),
+            bindless,
             gpu_context,
             msaa_samples,
             extended_dynamic_state3,
@@ -658,10 +679,10 @@ impl VulkanDevice {
     ) -> Result<(), DeviceError> {
         let wait_semaphore = vk::SemaphoreSubmitInfo::default()
             .semaphore(frame.image_available)
-            .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT);
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
         let signal_semaphore = vk::SemaphoreSubmitInfo::default()
             .semaphore(frame.render_finished)
-            .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT);
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
         let command_buffer_info =
             vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer);
         let submit_info = vk::SubmitInfo2::default()
@@ -754,8 +775,22 @@ impl VulkanDevice {
         let supports_mesh_shader = supported_extensions
             .iter()
             .any(|ext| ext.extension_name_as_c_str() == Ok(ash::ext::mesh_shader::NAME));
+        // Required, not optional, unlike eds3/mesh_shader above: the bindless
+        // descriptor layer (`BindlessDescriptors`) is constructed
+        // unconditionally in `VulkanDevice::new`, so a missing extension here
+        // must fail device creation with a clear error rather than let
+        // `BindlessDescriptors::new` fail later against a half-enabled device.
+        let supports_descriptor_buffer = supported_extensions
+            .iter()
+            .any(|ext| ext.extension_name_as_c_str() == Ok(ash::ext::descriptor_buffer::NAME));
+        if !supports_descriptor_buffer {
+            return Err(DeviceError::DeviceCreation(vk::Result::ERROR_EXTENSION_NOT_PRESENT));
+        }
 
-        let mut device_extensions = vec![ash::khr::swapchain::NAME.as_ptr()];
+        let mut device_extensions = vec![
+            ash::khr::swapchain::NAME.as_ptr(),
+            ash::ext::descriptor_buffer::NAME.as_ptr(),
+        ];
         if supports_eds3 {
             device_extensions.push(ash::ext::extended_dynamic_state3::NAME.as_ptr());
         }
@@ -773,9 +808,14 @@ impl VulkanDevice {
         // layout (see `compile_shaders_with_capabilities`'s `glsl_force_scalar_layout`),
         // which back-to-back `float3` fields need — otherwise SPIR-V validation
         // rejects them for "improperly straddling" a 16-byte vector boundary.
+        // descriptor_binding_partially_bound: required by the bindless
+        // descriptor set layout's PARTIALLY_BOUND binding flags
+        // (`BindlessDescriptors::create_layout`) — `descriptor_indexing`
+        // alone is a separate, unrelated feature bit and does not imply it.
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
             .descriptor_indexing(true)
+            .descriptor_binding_partially_bound(true)
             .scalar_block_layout(true);
 
         // shader_draw_parameters backs SPIR-V's DrawParameters capability,
@@ -789,8 +829,16 @@ impl VulkanDevice {
 
         // multi_draw_indirect lets Renderer::render batch every distinct
         // StaticMesh drawn this frame into a single indirect draw call with
-        // one DrawIndexedIndirectCommand per mesh.
-        let features = vk::PhysicalDeviceFeatures::default().multi_draw_indirect(true);
+        // one DrawIndexedIndirectCommand per mesh. draw_indirect_first_instance
+        // is required as soon as any of those DrawIndexedIndirectCommands has
+        // a nonzero firstInstance (every group after the first one drawn) —
+        // without it, VUID-VkDrawIndexedIndirectCommand-firstInstance-00554
+        // forbids nonzero firstInstance outright, and `vertexMain`'s
+        // `SV_StartInstanceLocation`-based absolute instance indexing (see
+        // `geometry.slang`) depends on the driver actually honoring it.
+        let features = vk::PhysicalDeviceFeatures::default()
+            .multi_draw_indirect(true)
+            .draw_indirect_first_instance(true);
 
         let mut eds3_features = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
             .extended_dynamic_state3_rasterization_samples(true);
@@ -801,13 +849,17 @@ impl VulkanDevice {
         let mut mesh_shader_features =
             vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true);
 
+        let mut descriptor_buffer_features =
+            vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
+
         let mut create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(std::slice::from_ref(&queue_create_info))
             .enabled_extension_names(&device_extensions)
             .enabled_features(&features)
             .push_next(&mut features11)
             .push_next(&mut features12)
-            .push_next(&mut features13);
+            .push_next(&mut features13)
+            .push_next(&mut descriptor_buffer_features);
         if supports_eds3 {
             create_info = create_info.push_next(&mut eds3_features);
         }
@@ -848,6 +900,8 @@ impl VulkanDevice {
         frame: &AcquiredFrame,
         extent: vk::Extent2D,
     ) -> Result<(), DeviceError> {
+        self.bindless.tick_retirements(&self.allocator);
+
         let command_buffer = self.command_buffers[frame.frame_index];
 
         unsafe {
@@ -1177,28 +1231,216 @@ impl GPUDevice for VulkanDevice {
         &self.buffers
     }
 
+    fn create_image(&mut self, props: &ImageProps) -> Result<ImageHandle, DeviceError> {
+        let image_info = vk::ImageCreateInfo::default()
+            .flags(if props.cube_compatible {
+                vk::ImageCreateFlags::CUBE_COMPATIBLE
+            } else {
+                vk::ImageCreateFlags::empty()
+            })
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(props.format)
+            .extent(vk::Extent3D { width: props.width, height: props.height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(props.array_layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(props.usage | vk::ImageUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let alloc_info =
+            vk_mem::AllocationCreateInfo { usage: vk_mem::MemoryUsage::AutoPreferDevice, ..Default::default() };
+
+        let (image, allocation) = unsafe { self.allocator.create_image(&image_info, &alloc_info) }
+            .map_err(DeviceError::ResourceAllocation)?;
+
+        let record = ImageRecord {
+            debug_name: props.debug_name.to_string(),
+            array_layers: props.array_layers,
+            native: ImageImpl(image, allocation),
+        };
+        Ok(self.images.insert(record))
+    }
+
+    fn destroy_image(&mut self, handle: ImageHandle) {
+        let Some(record) = self.images.remove(handle) else {
+            log::warn!("destroy_image called with unknown or stale {handle:?}");
+            return;
+        };
+        let ImageImpl(image, mut allocation) = record.native;
+        unsafe { self.allocator.destroy_image(image, &mut allocation) };
+    }
+
+    fn image_pool(&self) -> &Pool<ImageRecord, ImageTag> {
+        &self.images
+    }
+
     fn create_image_view(&mut self, props: &ImageViewProps) -> Result<ImageViewHandle, DeviceError> {
-        todo!()
+        debug_assert!(
+            props.kind == ImageViewKind::Sampled,
+            "create_image_view is the sampled-image-view entry point; use create_storage_image_view for storage views"
+        );
+        let image_record = self.images.get(props.image).ok_or(DeviceError::InvalidArgument)?;
+        let ImageImpl(image, _) = image_record.native;
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(props.format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let view = unsafe { self.device.create_image_view(&view_info, None) }
+            .map_err(DeviceError::PipelineCreation)?;
+
+        let record = ImageViewRecord {
+            debug_name: props.debug_name.to_string(),
+            native: ImageViewImpl(view, vk::ImageViewType::TYPE_2D),
+        };
+        Ok(self
+            .image_views
+            .insert(&self.bindless, record, view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL))
     }
 
     fn destroy_image_view(&mut self, handle: ImageViewHandle) {
-        todo!()
+        let Some(record) = self.image_views.remove(&self.bindless, handle) else {
+            log::warn!("destroy_image_view called with unknown or stale {handle:?}");
+            return;
+        };
+        let ImageViewImpl(view, _) = record.native;
+        unsafe { self.device.destroy_image_view(view, None) };
     }
 
-    fn image_view_pool(&self) -> &Pool<ImageViewRecord, ImageViewTag> {
-        todo!()
+    fn image_view_pool(&self) -> &BindlessImagePool<ImageViewTag> {
+        &self.image_views
     }
 
-    fn create_storage_image_view(&mut self, props: &ImageViewProps) -> Result<StorageImageViewHandle, DeviceError> {
-        todo!()
+    fn create_storage_image_view(
+        &mut self,
+        props: &ImageViewProps,
+    ) -> Result<StorageImageViewHandle, DeviceError> {
+        debug_assert!(
+            props.kind == ImageViewKind::Storage,
+            "create_storage_image_view is the storage-image-view entry point; use create_image_view for sampled views"
+        );
+        let image_record = self.images.get(props.image).ok_or(DeviceError::InvalidArgument)?;
+        let ImageImpl(image, _) = image_record.native;
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(props.format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let view = unsafe { self.device.create_image_view(&view_info, None) }
+            .map_err(DeviceError::PipelineCreation)?;
+
+        let record = ImageViewRecord {
+            debug_name: props.debug_name.to_string(),
+            native: ImageViewImpl(view, vk::ImageViewType::TYPE_2D),
+        };
+        Ok(self
+            .storage_image_views
+            .insert(&self.bindless, record, view, vk::ImageLayout::GENERAL))
     }
 
     fn destroy_storage_image_view(&mut self, handle: StorageImageViewHandle) {
-        todo!()
+        let Some(record) = self.storage_image_views.remove(&self.bindless, handle) else {
+            log::warn!("destroy_storage_image_view called with unknown or stale {handle:?}");
+            return;
+        };
+        let ImageViewImpl(view, _) = record.native;
+        unsafe { self.device.destroy_image_view(view, None) };
     }
 
-    fn storage_image_view_pool(&self) -> &Pool<ImageViewRecord, StorageImageViewTag> {
-        todo!()
+    fn storage_image_view_pool(&self) -> &BindlessImagePool<StorageImageViewTag> {
+        &self.storage_image_views
+    }
+
+    fn create_cube_image_view(&mut self, props: &ImageViewProps) -> Result<CubeImageViewHandle, DeviceError> {
+        let image_record = self.images.get(props.image).ok_or(DeviceError::InvalidArgument)?;
+        let ImageImpl(image, _) = image_record.native;
+        let layer_count = image_record.array_layers;
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::CUBE)
+            .format(props.format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count,
+            });
+        let view = unsafe { self.device.create_image_view(&view_info, None) }
+            .map_err(DeviceError::PipelineCreation)?;
+
+        let record = ImageViewRecord {
+            debug_name: props.debug_name.to_string(),
+            native: ImageViewImpl(view, vk::ImageViewType::CUBE),
+        };
+        Ok(self
+            .cube_image_views
+            .insert(&self.bindless, record, view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL))
+    }
+
+    fn destroy_cube_image_view(&mut self, handle: CubeImageViewHandle) {
+        let Some(record) = self.cube_image_views.remove(&self.bindless, handle) else {
+            log::warn!("destroy_cube_image_view called with unknown or stale {handle:?}");
+            return;
+        };
+        let ImageViewImpl(view, _) = record.native;
+        unsafe { self.device.destroy_image_view(view, None) };
+    }
+
+    fn cube_image_view_pool(&self) -> &BindlessImagePool<CubeImageViewTag> {
+        &self.cube_image_views
+    }
+
+    fn create_sampler(&mut self, info: &vk::SamplerCreateInfo) -> Result<SamplerHandle, DeviceError> {
+        let sampler = unsafe { self.device.create_sampler(info, None) }
+            .map_err(DeviceError::ResourceAllocation)?;
+        Ok(self.samplers.insert(&self.bindless, sampler))
+    }
+
+    fn destroy_sampler(&mut self, handle: SamplerHandle) {
+        let Some(sampler) = self.samplers.remove(&self.bindless, handle) else {
+            log::warn!("destroy_sampler called with unknown or stale {handle:?}");
+            return;
+        };
+        unsafe { self.device.destroy_sampler(sampler, None) };
+    }
+
+    fn sampler_pool(&self) -> &BindlessSamplerPool<SamplerTag> {
+        &self.samplers
+    }
+
+    fn create_comparison_sampler(&mut self, info: &vk::SamplerCreateInfo) -> Result<ComparisonSamplerHandle, DeviceError> {
+        let sampler = unsafe { self.device.create_sampler(info, None) }
+            .map_err(DeviceError::ResourceAllocation)?;
+        Ok(self.comparison_samplers.insert(&self.bindless, sampler))
+    }
+
+    fn destroy_comparison_sampler(&mut self, handle: ComparisonSamplerHandle) {
+        let Some(sampler) = self.comparison_samplers.remove(&self.bindless, handle) else {
+            log::warn!("destroy_comparison_sampler called with unknown or stale {handle:?}");
+            return;
+        };
+        unsafe { self.device.destroy_sampler(sampler, None) };
+    }
+
+    fn comparison_sampler_pool(&self) -> &BindlessSamplerPool<ComparisonSamplerTag> {
+        &self.comparison_samplers
     }
 
     fn submit(&mut self, command_buffers: &[CommandBuffer]) -> Result<(), DeviceError> {
@@ -1231,6 +1473,11 @@ impl Drop for VulkanDevice {
                 log::warn!("  {h:?} \"{}\" ({} bytes)", r.debug_name, r.size_bytes);
             }
         }
+
+        // Must run before the allocator is torn down below, and while
+        // `self.device` is still valid.
+        self.bindless.destroy(&self.device, &self.allocator);
+
         unsafe {
             // Must run before `destroy_device`: VMA retains freed
             // VkDeviceMemory blocks for reuse and only actually frees them

@@ -267,18 +267,22 @@ pub struct Renderer {
     sample_count: vk::SampleCountFlags,
 
     extent: vk::Extent2D,
-    depth_image: vk::Image,
-    depth_allocation: vk_mem::Allocation,
-    depth_view: vk::ImageView,
-    msaa_color_image: vk::Image,
-    msaa_color_allocation: vk_mem::Allocation,
-    msaa_color_view: vk::ImageView,
+    // One copy per frame in flight, so frame N+1's writes never race frame
+    // N's still-in-flight reads/writes of the same attachment (unlike the
+    // swapchain images, these aren't cycled by the swapchain itself).
+    depth_images: Vec<vk::Image>,
+    depth_allocations: Vec<vk_mem::Allocation>,
+    depth_views: Vec<vk::ImageView>,
+    msaa_color_images: Vec<vk::Image>,
+    msaa_color_allocations: Vec<vk_mem::Allocation>,
+    msaa_color_views: Vec<vk::ImageView>,
     // Single-sample HDR resolve target the geometry pass's MSAA color target
     // resolves into; the tonemap pass then samples this to produce the final
-    // LDR image written to the swapchain.
-    hdr_resolve_image: vk::Image,
-    hdr_resolve_allocation: vk_mem::Allocation,
-    hdr_resolve_view: vk::ImageView,
+    // LDR image written to the swapchain. One per frame in flight, same
+    // reasoning as the depth/MSAA targets above.
+    hdr_resolve_images: Vec<vk::Image>,
+    hdr_resolve_allocations: Vec<vk_mem::Allocation>,
+    hdr_resolve_views: Vec<vk::ImageView>,
 
     tonemap_vertex_shader: vk::ShaderModule,
     tonemap_fragment_shader: vk::ShaderModule,
@@ -287,7 +291,8 @@ pub struct Renderer {
     tonemap_sampler: vk::Sampler,
     tonemap_descriptor_set_layout: vk::DescriptorSetLayout,
     tonemap_descriptor_pool: vk::DescriptorPool,
-    tonemap_descriptor_set: vk::DescriptorSet,
+    // One per frame in flight, each bound to that frame's `hdr_resolve_views` entry.
+    tonemap_descriptor_sets: Vec<vk::DescriptorSet>,
 
     // Set by `request_capture`, consumed by `render`, which starts the actual
     // GPU-side copy; `poll_capture` later reads the result back once safe.
@@ -349,20 +354,44 @@ impl Renderer {
             rasterization_samples_dynamic,
         )?;
 
-        let (depth_image, depth_allocation, depth_view) =
-            create_depth_target(device, allocator, extent, sample_count)?;
-        let (msaa_color_image, msaa_color_allocation, msaa_color_view) =
-            create_color_target(device, allocator, extent, HDR_FORMAT, sample_count)?;
-        let (hdr_resolve_image, hdr_resolve_allocation, hdr_resolve_view) =
-            create_hdr_resolve_target(device, allocator, extent)?;
+        let mut depth_images = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut depth_allocations = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut depth_views = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut msaa_color_images = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut msaa_color_allocations = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut msaa_color_views = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut hdr_resolve_images = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut hdr_resolve_allocations = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut hdr_resolve_views = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        for _ in 0..MAX_FRAMES_IN_FLIGHT {
+            let (depth_image, depth_allocation, depth_view) =
+                create_depth_target(device, allocator, extent, sample_count)?;
+            depth_images.push(depth_image);
+            depth_allocations.push(depth_allocation);
+            depth_views.push(depth_view);
+
+            let (msaa_color_image, msaa_color_allocation, msaa_color_view) =
+                create_color_target(device, allocator, extent, HDR_FORMAT, sample_count)?;
+            msaa_color_images.push(msaa_color_image);
+            msaa_color_allocations.push(msaa_color_allocation);
+            msaa_color_views.push(msaa_color_view);
+
+            let (hdr_resolve_image, hdr_resolve_allocation, hdr_resolve_view) =
+                create_hdr_resolve_target(device, allocator, extent)?;
+            hdr_resolve_images.push(hdr_resolve_image);
+            hdr_resolve_allocations.push(hdr_resolve_allocation);
+            hdr_resolve_views.push(hdr_resolve_view);
+        }
 
         let (tonemap_vertex_spirv, tonemap_fragment_spirv) =
             compile_shaders(TONEMAP_MODULE_NAME, VERTEX_ENTRY_POINT, FRAGMENT_ENTRY_POINT)?;
         let tonemap_vertex_shader = create_shader_module(device, &tonemap_vertex_spirv)?;
         let tonemap_fragment_shader = create_shader_module(device, &tonemap_fragment_spirv)?;
-        let (tonemap_descriptor_set_layout, tonemap_descriptor_pool, tonemap_descriptor_set, tonemap_sampler) =
+        let (tonemap_descriptor_set_layout, tonemap_descriptor_pool, tonemap_descriptor_sets, tonemap_sampler) =
             create_tonemap_descriptor_resources(device)?;
-        update_tonemap_descriptor(device, tonemap_descriptor_set, tonemap_sampler, hdr_resolve_view);
+        for (&descriptor_set, &hdr_resolve_view) in tonemap_descriptor_sets.iter().zip(&hdr_resolve_views) {
+            update_tonemap_descriptor(device, descriptor_set, tonemap_sampler, hdr_resolve_view);
+        }
         let tonemap_pipeline_layout = create_tonemap_pipeline_layout(device, tonemap_descriptor_set_layout)?;
         let tonemap_pipeline = create_tonemap_pipeline(
             device,
@@ -474,15 +503,15 @@ impl Renderer {
             color_format,
             sample_count,
             extent,
-            depth_image,
-            depth_allocation,
-            depth_view,
-            msaa_color_image,
-            msaa_color_allocation,
-            msaa_color_view,
-            hdr_resolve_image,
-            hdr_resolve_allocation,
-            hdr_resolve_view,
+            depth_images,
+            depth_allocations,
+            depth_views,
+            msaa_color_images,
+            msaa_color_allocations,
+            msaa_color_views,
+            hdr_resolve_images,
+            hdr_resolve_allocations,
+            hdr_resolve_views,
             tonemap_vertex_shader,
             tonemap_fragment_shader,
             tonemap_pipeline_layout,
@@ -490,7 +519,7 @@ impl Renderer {
             tonemap_sampler,
             tonemap_descriptor_set_layout,
             tonemap_descriptor_pool,
-            tonemap_descriptor_set,
+            tonemap_descriptor_sets,
             capture_requested: false,
             pending_capture: None,
             instance_buffers,
@@ -515,31 +544,40 @@ impl Renderer {
         let allocator = ctx.allocator();
 
         unsafe {
-            device.destroy_image_view(self.depth_view, None);
-            allocator.destroy_image(self.depth_image, &mut self.depth_allocation);
-            device.destroy_image_view(self.msaa_color_view, None);
-            allocator.destroy_image(self.msaa_color_image, &mut self.msaa_color_allocation);
-            device.destroy_image_view(self.hdr_resolve_view, None);
-            allocator.destroy_image(self.hdr_resolve_image, &mut self.hdr_resolve_allocation);
+            for i in 0..MAX_FRAMES_IN_FLIGHT {
+                device.destroy_image_view(self.depth_views[i], None);
+                allocator.destroy_image(self.depth_images[i], &mut self.depth_allocations[i]);
+                device.destroy_image_view(self.msaa_color_views[i], None);
+                allocator.destroy_image(self.msaa_color_images[i], &mut self.msaa_color_allocations[i]);
+                device.destroy_image_view(self.hdr_resolve_views[i], None);
+                allocator.destroy_image(self.hdr_resolve_images[i], &mut self.hdr_resolve_allocations[i]);
+            }
         }
 
-        let (depth_image, depth_allocation, depth_view) =
-            create_depth_target(device, allocator, extent, self.sample_count)?;
-        let (msaa_color_image, msaa_color_allocation, msaa_color_view) =
-            create_color_target(device, allocator, extent, HDR_FORMAT, self.sample_count)?;
-        let (hdr_resolve_image, hdr_resolve_allocation, hdr_resolve_view) =
-            create_hdr_resolve_target(device, allocator, extent)?;
-        update_tonemap_descriptor(device, self.tonemap_descriptor_set, self.tonemap_sampler, hdr_resolve_view);
+        for i in 0..MAX_FRAMES_IN_FLIGHT {
+            let (depth_image, depth_allocation, depth_view) =
+                create_depth_target(device, allocator, extent, self.sample_count)?;
+            let (msaa_color_image, msaa_color_allocation, msaa_color_view) =
+                create_color_target(device, allocator, extent, HDR_FORMAT, self.sample_count)?;
+            let (hdr_resolve_image, hdr_resolve_allocation, hdr_resolve_view) =
+                create_hdr_resolve_target(device, allocator, extent)?;
+            update_tonemap_descriptor(
+                device,
+                self.tonemap_descriptor_sets[i],
+                self.tonemap_sampler,
+                hdr_resolve_view,
+            );
 
-        self.depth_image = depth_image;
-        self.depth_allocation = depth_allocation;
-        self.depth_view = depth_view;
-        self.msaa_color_image = msaa_color_image;
-        self.msaa_color_allocation = msaa_color_allocation;
-        self.msaa_color_view = msaa_color_view;
-        self.hdr_resolve_image = hdr_resolve_image;
-        self.hdr_resolve_allocation = hdr_resolve_allocation;
-        self.hdr_resolve_view = hdr_resolve_view;
+            self.depth_images[i] = depth_image;
+            self.depth_allocations[i] = depth_allocation;
+            self.depth_views[i] = depth_view;
+            self.msaa_color_images[i] = msaa_color_image;
+            self.msaa_color_allocations[i] = msaa_color_allocation;
+            self.msaa_color_views[i] = msaa_color_view;
+            self.hdr_resolve_images[i] = hdr_resolve_image;
+            self.hdr_resolve_allocations[i] = hdr_resolve_allocation;
+            self.hdr_resolve_views[i] = hdr_resolve_view;
+        }
         self.extent = extent;
 
         Ok(())
@@ -724,7 +762,7 @@ impl Renderer {
                 .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
                 .old_layout(vk::ImageLayout::UNDEFINED)
                 .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .image(self.msaa_color_image)
+                .image(self.msaa_color_images[frame.frame_index])
                 .subresource_range(color_subresource_range());
             // The HDR resolve target is fully overwritten by the MSAA resolve
             // below, so its prior contents never need to survive either.
@@ -735,7 +773,7 @@ impl Renderer {
                 .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
                 .old_layout(vk::ImageLayout::UNDEFINED)
                 .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .image(self.hdr_resolve_image)
+                .image(self.hdr_resolve_images[frame.frame_index])
                 .subresource_range(color_subresource_range());
             // Depth is cleared every frame (see `depth_attachment` below), so its
             // prior contents never need to survive the UNDEFINED -> ATTACHMENT
@@ -750,7 +788,7 @@ impl Renderer {
                 .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
                 .old_layout(vk::ImageLayout::UNDEFINED)
                 .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
-                .image(self.depth_image)
+                .image(self.depth_images[frame.frame_index])
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::DEPTH,
                     base_mip_level: 0,
@@ -779,7 +817,7 @@ impl Renderer {
             // the meshlet pass can `LOAD` them and finish the MSAA resolve
             // into `hdr_resolve_view` itself, whether or not it draws anything.
             let color_attachment = vk::RenderingAttachmentInfo::default()
-                .image_view(self.msaa_color_view)
+                .image_view(self.msaa_color_views[frame.frame_index])
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
                 .store_op(vk::AttachmentStoreOp::STORE)
@@ -789,7 +827,7 @@ impl Renderer {
                     },
                 });
             let depth_attachment = vk::RenderingAttachmentInfo::default()
-                .image_view(self.depth_view)
+                .image_view(self.depth_views[frame.frame_index])
                 .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
                 .store_op(vk::AttachmentStoreOp::STORE)
@@ -915,7 +953,7 @@ impl Renderer {
                 )
                 .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .image(self.msaa_color_image)
+                .image(self.msaa_color_images[frame.frame_index])
                 .subresource_range(color_subresource_range());
             let depth_write_barrier = vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(
@@ -933,7 +971,7 @@ impl Renderer {
                 )
                 .old_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
                 .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
-                .image(self.depth_image)
+                .image(self.depth_images[frame.frame_index])
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::DEPTH,
                     base_mip_level: 0,
@@ -954,15 +992,15 @@ impl Renderer {
             // the tonemap pass below regardless of whether anything meshlet-
             // shaded is drawn this frame — happens here instead.
             let meshlet_color_attachment = vk::RenderingAttachmentInfo::default()
-                .image_view(self.msaa_color_view)
+                .image_view(self.msaa_color_views[frame.frame_index])
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .resolve_mode(vk::ResolveModeFlags::AVERAGE)
-                .resolve_image_view(self.hdr_resolve_view)
+                .resolve_image_view(self.hdr_resolve_views[frame.frame_index])
                 .resolve_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::LOAD)
                 .store_op(vk::AttachmentStoreOp::DONT_CARE);
             let meshlet_depth_attachment = vk::RenderingAttachmentInfo::default()
-                .image_view(self.depth_view)
+                .image_view(self.depth_views[frame.frame_index])
                 .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::LOAD)
                 .store_op(vk::AttachmentStoreOp::DONT_CARE);
@@ -1051,7 +1089,7 @@ impl Renderer {
                 .dst_access_mask(vk::AccessFlags2::SHADER_READ)
                 .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .image(self.hdr_resolve_image)
+                .image(self.hdr_resolve_images[frame.frame_index])
                 .subresource_range(color_subresource_range());
             device.cmd_pipeline_barrier2(
                 command_buffer,
@@ -1078,7 +1116,7 @@ impl Renderer {
                 vk::PipelineBindPoint::GRAPHICS,
                 self.tonemap_pipeline_layout,
                 0,
-                std::slice::from_ref(&self.tonemap_descriptor_set),
+                std::slice::from_ref(&self.tonemap_descriptor_sets[frame.frame_index]),
                 &[],
             );
             device.cmd_draw(command_buffer, FULLSCREEN_TRIANGLE_VERTEX_COUNT, 1, 0, 0);
@@ -1223,12 +1261,14 @@ impl Renderer {
                 device.destroy_pipeline_layout(layout, None);
             }
 
-            device.destroy_image_view(self.depth_view, None);
-            allocator.destroy_image(self.depth_image, &mut self.depth_allocation);
-            device.destroy_image_view(self.msaa_color_view, None);
-            allocator.destroy_image(self.msaa_color_image, &mut self.msaa_color_allocation);
-            device.destroy_image_view(self.hdr_resolve_view, None);
-            allocator.destroy_image(self.hdr_resolve_image, &mut self.hdr_resolve_allocation);
+            for i in 0..MAX_FRAMES_IN_FLIGHT {
+                device.destroy_image_view(self.depth_views[i], None);
+                allocator.destroy_image(self.depth_images[i], &mut self.depth_allocations[i]);
+                device.destroy_image_view(self.msaa_color_views[i], None);
+                allocator.destroy_image(self.msaa_color_images[i], &mut self.msaa_color_allocations[i]);
+                device.destroy_image_view(self.hdr_resolve_views[i], None);
+                allocator.destroy_image(self.hdr_resolve_images[i], &mut self.hdr_resolve_allocations[i]);
+            }
 
             device.destroy_pipeline(self.tonemap_pipeline, None);
             device.destroy_pipeline_layout(self.tonemap_pipeline_layout, None);
@@ -1796,13 +1836,14 @@ fn create_hdr_resolve_target(
     Ok((image, allocation, view))
 }
 
-/// Creates the tonemap pass's sampler and single combined-image-sampler
-/// descriptor set (binding 0, fragment stage only). The set is left pointing
-/// at nothing until `update_tonemap_descriptor` targets it at the HDR resolve
-/// view, since that view doesn't exist until after this returns.
+/// Creates the tonemap pass's sampler and one combined-image-sampler
+/// descriptor set per frame in flight (binding 0, fragment stage only). Each
+/// set is left pointing at nothing until `update_tonemap_descriptor` targets
+/// it at that frame's HDR resolve view, since those views don't exist until
+/// after this returns.
 fn create_tonemap_descriptor_resources(
     device: &ash::Device,
-) -> Result<(vk::DescriptorSetLayout, vk::DescriptorPool, vk::DescriptorSet, vk::Sampler), DeviceError> {
+) -> Result<(vk::DescriptorSetLayout, vk::DescriptorPool, Vec<vk::DescriptorSet>, vk::Sampler), DeviceError> {
     let sampler_info = vk::SamplerCreateInfo::default()
         .mag_filter(vk::Filter::NEAREST)
         .min_filter(vk::Filter::NEAREST)
@@ -1825,21 +1866,22 @@ fn create_tonemap_descriptor_resources(
 
     let pool_size = vk::DescriptorPoolSize {
         ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-        descriptor_count: 1,
+        descriptor_count: MAX_FRAMES_IN_FLIGHT as u32,
     };
     let pool_info = vk::DescriptorPoolCreateInfo::default()
-        .max_sets(1)
+        .max_sets(MAX_FRAMES_IN_FLIGHT as u32)
         .pool_sizes(std::slice::from_ref(&pool_size));
     let descriptor_pool = unsafe { device.create_descriptor_pool(&pool_info, None) }
         .map_err(DeviceError::PipelineCreation)?;
 
+    let set_layouts = [descriptor_set_layout; MAX_FRAMES_IN_FLIGHT];
     let alloc_info = vk::DescriptorSetAllocateInfo::default()
         .descriptor_pool(descriptor_pool)
-        .set_layouts(std::slice::from_ref(&descriptor_set_layout));
-    let descriptor_set = unsafe { device.allocate_descriptor_sets(&alloc_info) }
-        .map_err(DeviceError::PipelineCreation)?[0];
+        .set_layouts(&set_layouts);
+    let descriptor_sets = unsafe { device.allocate_descriptor_sets(&alloc_info) }
+        .map_err(DeviceError::PipelineCreation)?;
 
-    Ok((descriptor_set_layout, descriptor_pool, descriptor_set, sampler))
+    Ok((descriptor_set_layout, descriptor_pool, descriptor_sets, sampler))
 }
 
 /// Points `descriptor_set`'s binding 0 at `hdr_resolve_view`; called once at

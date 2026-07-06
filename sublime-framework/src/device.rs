@@ -53,12 +53,18 @@ pub struct BufferTag;
 pub struct ImageTag;
 pub struct ImageViewTag;
 pub struct StorageImageViewTag;
+pub struct CubeImageViewTag;
+pub struct SamplerTag;
+pub struct ComparisonSamplerTag;
 pub struct PipelineTag;
 
 pub type ImageHandle = crate::object_pool::Handle<ImageTag>;
 pub type BufferHandle = crate::object_pool::Handle<BufferTag>;
 pub type ImageViewHandle = crate::object_pool::Handle<ImageViewTag>;
 pub type StorageImageViewHandle = crate::object_pool::Handle<StorageImageViewTag>;
+pub type CubeImageViewHandle = crate::object_pool::Handle<CubeImageViewTag>;
+pub type SamplerHandle = crate::object_pool::Handle<SamplerTag>;
+pub type ComparisonSamplerHandle = crate::object_pool::Handle<ComparisonSamplerTag>;
 pub type PipelineHandle = crate::object_pool::Handle<PipelineTag>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,6 +105,21 @@ pub struct ImageViewProps<'a> {
     pub debug_name: &'a str,
 }
 
+/// Minimal image-creation surface backing `ImageViewProps::image` — added
+/// alongside the bindless descriptor-buffer layer since nothing in this
+/// repo created raw `vk::Image`s before it. 2D only, single mip, `OPTIMAL`
+/// tiling; `cube_compatible` sets `CUBE_COMPATIBLE` for the six-layer images
+/// `create_cube_image_view` expects.
+pub struct ImageProps<'a> {
+    pub format: ash::vk::Format,
+    pub width: u32,
+    pub height: u32,
+    pub array_layers: u32,
+    pub cube_compatible: bool,
+    pub usage: ash::vk::ImageUsageFlags,
+    pub debug_name: &'a str,
+}
+
 pub struct BufferImpl(
     pub(crate) ash::vk::Buffer,
     pub(crate) vk_mem::Allocation,
@@ -110,7 +131,16 @@ pub struct BufferRecord {
     pub native: BufferImpl, // e.g. (vk::Buffer, vk_mem::Allocation)
 }
 
-pub struct ImageViewImpl(ash::vk::ImageView, ash::vk::ImageViewType);
+pub struct ImageImpl(pub(crate) ash::vk::Image, pub(crate) vk_mem::Allocation);
+pub struct ImageRecord {
+    pub debug_name: String,
+    // Needed by `create_cube_image_view` to view all six layers without a
+    // caller-supplied layer count.
+    pub array_layers: u32,
+    pub native: ImageImpl,
+}
+
+pub struct ImageViewImpl(pub(crate) ash::vk::ImageView, pub(crate) ash::vk::ImageViewType);
 pub struct ImageViewRecord {
     pub debug_name: String,
     pub native: ImageViewImpl,
@@ -122,23 +152,51 @@ pub trait GPUDevice {
     fn destroy_buffer(&mut self, handle: BufferHandle);
     fn buffer_pool(&self) -> &crate::object_pool::Pool<BufferRecord, BufferTag>;
 
-    // Sampled image views
+    // Images (backing store for the image views below)
+    fn create_image(&mut self, props: &ImageProps) -> Result<ImageHandle, DeviceError>;
+    fn destroy_image(&mut self, handle: ImageHandle);
+    fn image_pool(&self) -> &crate::object_pool::Pool<ImageRecord, ImageTag>;
+
+    // Sampled image views (bindless binding 0)
     fn create_image_view(&mut self, props: &ImageViewProps)
     -> Result<ImageViewHandle, DeviceError>;
     fn destroy_image_view(&mut self, handle: ImageViewHandle);
-    fn image_view_pool(&self) -> &crate::object_pool::Pool<ImageViewRecord, ImageViewTag>;
+    fn image_view_pool(&self) -> &crate::bindless::BindlessImagePool<ImageViewTag>;
 
-    // Storage image views — same record shape, distinct pool/tag, so a
-    // StorageImageViewHandle can never be passed to destroy_image_view or
-    // vice versa; the compiler rejects it before it ever reaches a driver call.
+    // Storage image views (bindless binding 1) — same record shape, distinct
+    // pool/tag, so a StorageImageViewHandle can never be passed to
+    // destroy_image_view or vice versa; the compiler rejects it before it
+    // ever reaches a driver call.
     fn create_storage_image_view(
         &mut self,
         props: &ImageViewProps,
     ) -> Result<StorageImageViewHandle, DeviceError>;
     fn destroy_storage_image_view(&mut self, handle: StorageImageViewHandle);
-    fn storage_image_view_pool(
-        &self,
-    ) -> &crate::object_pool::Pool<ImageViewRecord, StorageImageViewTag>;
+    fn storage_image_view_pool(&self) -> &crate::bindless::BindlessImagePool<StorageImageViewTag>;
+
+    // Cube sampled image views (bindless binding 2)
+    fn create_cube_image_view(
+        &mut self,
+        props: &ImageViewProps,
+    ) -> Result<CubeImageViewHandle, DeviceError>;
+    fn destroy_cube_image_view(&mut self, handle: CubeImageViewHandle);
+    fn cube_image_view_pool(&self) -> &crate::bindless::BindlessImagePool<CubeImageViewTag>;
+
+    // Samplers (bindless binding 3)
+    fn create_sampler(
+        &mut self,
+        info: &ash::vk::SamplerCreateInfo,
+    ) -> Result<SamplerHandle, DeviceError>;
+    fn destroy_sampler(&mut self, handle: SamplerHandle);
+    fn sampler_pool(&self) -> &crate::bindless::BindlessSamplerPool<SamplerTag>;
+
+    // Comparison samplers (bindless binding 4)
+    fn create_comparison_sampler(
+        &mut self,
+        info: &ash::vk::SamplerCreateInfo,
+    ) -> Result<ComparisonSamplerHandle, DeviceError>;
+    fn destroy_comparison_sampler(&mut self, handle: ComparisonSamplerHandle);
+    fn comparison_sampler_pool(&self) -> &crate::bindless::BindlessSamplerPool<ComparisonSamplerTag>;
 
     // Coarse per-frame operations — still infrequent relative to draw calls.
     fn submit(&mut self, command_buffers: &[ash::vk::CommandBuffer]) -> Result<(), DeviceError>;

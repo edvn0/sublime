@@ -1,3 +1,4 @@
+mod bindless;
 mod camera;
 mod device;
 mod device_error;
@@ -18,6 +19,10 @@ mod vk_swapchain;
 pub use device_error::DeviceError;
 pub use object_pool::*;
 
+pub use bindless::{
+    BindlessBinding, BindlessCapacities, BindlessDescriptors, BindlessImageBinding,
+    BindlessImagePool, BindlessSamplerBinding, BindlessSamplerPool,
+};
 pub use camera::Camera;
 pub use device::GPUDevice;
 pub use gpu_context::GpuContext;

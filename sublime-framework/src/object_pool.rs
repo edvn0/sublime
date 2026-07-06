@@ -45,6 +45,12 @@ impl<Tag> Handle<Tag> {
             _marker: PhantomData,
         }
     }
+
+    /// The pool slot index this handle refers to — used directly as the
+    /// bindless descriptor array index for the binding backed by this pool.
+    pub fn index(&self) -> u32 {
+        self.index
+    }
 }
 
 enum Slot<T> {

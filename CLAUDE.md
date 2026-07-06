@@ -106,9 +106,23 @@ reproduced in detail here):
   struct needs `scalarBlockLayout`/`-force-glsl-scalar-layout` for
   back-to-back `float3` fields; `SPV_EXT_mesh_shader` needs SPIR-V ≥1.4
   (`-capability spirv_1_4+SPV_EXT_mesh_shader`, wired up in
-  `compile_shaders_with_capabilities`). All three are real, now fixed, and
-  `spirv-val` passes cleanly on both shader modules.
-- Ruled out: mixing classic+mesh pipelines in one render pass (put them in
+  `compile_shaders_with_capabilities`); `VkPhysicalDeviceFeatures::drawIndirectFirstInstance`
+  was never enabled, which is a hard VUID violation
+  (`VUID-VkDrawIndexedIndirectCommand-firstInstance-00554`) for *any*
+  multi-group indirect draw with nonzero `firstInstance` — pre-existing, not
+  new, but the classic pipeline's new `SV_StartInstanceLocation`-based
+  absolute-instance-index scheme (see above) depends on the driver actually
+  honoring it, so it's fixed too (`vk_device.rs`, `PhysicalDeviceFeatures`).
+  All four are real, now fixed, confirmed via `spirv-val`.
+- **Debug (validation-layer) builds are not a usable signal for this bug**:
+  even the unmodified pre-mesh-shader baseline (`git stash`, no meshlet code
+  at all) renders solid white under `cargo run` (debug) on this machine,
+  while rendering correctly under `cargo run --release` — validation-layer
+  overhead evidently perturbs this project's "first stable frame" capture
+  heuristic. **Always reproduce/verify in `--release`**; debug-build output
+  is only useful for reading the validation log text, not the screenshot.
+- Ruled out (all re-verified in `--release` after the fixes above, still
+  corrupts): mixing classic+mesh pipelines in one render pass (put them in
   separate passes — still corrupts); the `VK_KHR_maintenance5` inline-shader
   trick (switched to real `vk::ShaderModule`s — still corrupts); bad push
   constant/buffer-address values (logged at runtime — all looked sane:
@@ -118,7 +132,9 @@ reproduced in detail here):
   corrupts the whole frame, and the hardcoded triangle itself never even
   became visible); mesh-shader device limits (checked
   `VkPhysicalDeviceMeshShaderPropertiesEXT` via `vulkaninfoSDK` — nowhere
-  close to any limit for a 64-vertex/124-triangle meshlet).
+  close to any limit for a 64-vertex/124-triangle meshlet); the missing
+  `drawIndirectFirstInstance` feature (fixed it, re-tested in release — still
+  corrupts, so it wasn't the cause of *this* bug, just a separate real bug).
 - Not yet tried: the LunarG Crash Diagnostic Layer (`VK_LAYER_LUNARG_crash_diagnostic`,
   confirmed present in this SDK install) for actual GPU-hang diagnostics;
   testing on a different GPU/driver to see if this is Intel-Arc-driver-specific
