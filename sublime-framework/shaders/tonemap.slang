@@ -5,6 +5,13 @@
 // Positions are generated from the vertex index rather than a vertex buffer
 // (a single oversized triangle covering the whole screen, clipped by the
 // viewport), so this pass needs no vertex/index buffers bound.
+//
+// Set 0 is the engine-wide bindless descriptor buffer (same convention as
+// geometry.slang): the HDR resolve view is registered into the bindless
+// `SampledImage2D` binding (`VulkanDevice::register_external_image_view`,
+// called by `Renderer::new`/`resize`) rather than living in its own
+// per-pass descriptor set, and read here via a push-constant index instead
+// of a fixed binding.
 
 struct VertexOutput
 {
@@ -24,7 +31,18 @@ VertexOutput vertexMain(uint vertexIndex : SV_VertexID)
 }
 
 [[vk::binding(0, 0)]]
-Sampler2D hdrTexture;
+Texture2D<float4> gTextures[];
+[[vk::binding(3, 0)]]
+SamplerState gSamplers[];
+
+struct PushConstants
+{
+    uint hdrIndex;
+    uint samplerIndex;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<PushConstants> pc;
 
 // Narkowicz 2015 ACES filmic fit; cheap, well-behaved approximation of the
 // full ACES tonemap curve, operating directly on linear HDR color.
@@ -41,6 +59,10 @@ float3 acesFilmic(float3 color)
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target
 {
-    float3 hdrColor = hdrTexture.Sample(input.uv).rgb;
+    // `pc.hdrIndex`/`pc.samplerIndex` are the same for every invocation of
+    // this fullscreen triangle (dynamically uniform), so — unlike
+    // `geometry.slang`'s per-instance material textures — no
+    // `NonUniformResourceIndex` is needed here.
+    float3 hdrColor = gTextures[pc.hdrIndex].Sample(gSamplers[pc.samplerIndex], input.uv).rgb;
     return float4(acesFilmic(hdrColor), 1.0);
 }

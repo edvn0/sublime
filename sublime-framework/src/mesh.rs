@@ -233,13 +233,17 @@ pub fn cube() -> (Vec<Vertex>, Vec<u16>) {
         ),
     ];
 
+    // Matches `positions`' per-face winding order (see the indices below),
+    // so each face maps to a full, non-mirrored `[0,1]x[0,1]` UV square.
+    const QUAD_UVS: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+
     let mut vertices = Vec::with_capacity(CUBE_VERTEX_COUNT);
     let mut indices = Vec::with_capacity(CUBE_INDEX_COUNT);
 
     for (normal, positions) in faces {
         let base = vertices.len() as u16;
-        for position in positions {
-            vertices.push(Vertex { position, normal });
+        for (position, uv) in positions.into_iter().zip(QUAD_UVS) {
+            vertices.push(Vertex { position, normal, uv });
         }
         indices.extend_from_slice(&[
             base,
@@ -273,7 +277,11 @@ pub fn sphere() -> (Vec<Vertex>, Vec<u16>) {
                 normal[1] * HALF_EXTENT,
                 normal[2] * HALF_EXTENT,
             ];
-            vertices.push(Vertex { position, normal });
+            let uv = [
+                sector as f32 / SPHERE_SECTORS as f32,
+                ring as f32 / SPHERE_RINGS as f32,
+            ];
+            vertices.push(Vertex { position, normal, uv });
         }
     }
 
@@ -321,7 +329,8 @@ pub fn capsule(radius: f32, cylinder_height: f32) -> (Vec<Vertex>, Vec<u16>) {
     }
 
     let mut vertices = Vec::with_capacity(CAPSULE_VERTEX_COUNT);
-    for &(theta_index, y_offset) in &rows {
+    let row_count = rows.len();
+    for (row, &(theta_index, y_offset)) in rows.iter().enumerate() {
         let theta = std::f32::consts::PI * theta_index as f32 / ring_count as f32;
         let (sin_theta, cos_theta) = theta.sin_cos();
         for sector in 0..=CAPSULE_SECTORS {
@@ -333,7 +342,11 @@ pub fn capsule(radius: f32, cylinder_height: f32) -> (Vec<Vertex>, Vec<u16>) {
                 normal[1] * radius + y_offset,
                 normal[2] * radius,
             ];
-            vertices.push(Vertex { position, normal });
+            let uv = [
+                sector as f32 / CAPSULE_SECTORS as f32,
+                row as f32 / (row_count - 1) as f32,
+            ];
+            vertices.push(Vertex { position, normal, uv });
         }
     }
 

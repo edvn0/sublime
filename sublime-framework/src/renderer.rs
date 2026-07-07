@@ -1,15 +1,23 @@
 use std::collections::HashMap;
+use std::path::Path;
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
 use ash::vk;
+use notify_debouncer_mini::notify::RecommendedWatcher;
+use notify_debouncer_mini::notify::RecursiveMode;
+use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
 use shader_slang::Downcast;
 use vk_mem::Alloc;
 
 use crate::camera::Camera;
-use crate::device::{BufferHandle, BufferRecord, BufferTag, GPUDevice};
-use crate::object_pool::Pool;
+use crate::device::{
+    BufferHandle, BufferRecord, BufferTag, GPUDevice, ImageViewHandle, SamplerHandle,
+};
 use crate::device_error::DeviceError;
-use crate::material::Material;
+use crate::material::{AlphaMode, Material};
 use crate::mesh::{MeshletStaticMesh, StaticMesh};
+use crate::object_pool::Pool;
 use crate::scene::{MaterialOverride, Mesh, MeshletDraw, Scene, Transform};
 use crate::swapchain::{AcquiredFrame, MAX_FRAMES_IN_FLIGHT};
 use crate::vertex::{InstanceData, Vertex};
@@ -26,6 +34,10 @@ const MESH_ENTRY_POINT: &str = "meshMain";
 /// preserve the original name, but isn't enabled here), so both pipeline
 /// stages must look up `main` rather than `VERTEX_ENTRY_POINT`/`FRAGMENT_ENTRY_POINT`.
 const SPIRV_ENTRY_POINT_NAME: &str = "main";
+/// Debounce window for the shader hot-reload watcher: coalesces the burst of
+/// filesystem events a single editor save can produce (write + rename, or
+/// multiple writes) into one reload.
+const SHADER_RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
 
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 /// The geometry pass renders into this format (both the MSAA color target and
@@ -45,6 +57,51 @@ const CAPTURE_BYTES_PER_PIXEL: u32 = 4;
 /// screen, clipped by the viewport, needs no vertex/index buffers.
 const FULLSCREEN_TRIANGLE_VERTEX_COUNT: u32 = 3;
 
+/// The three baked pipeline variants every classic/meshlet draw picks between,
+/// keyed off each instance's resolved `Material::alpha_mode`. Blend-vs-not and
+/// alpha-to-coverage-vs-not are *static* `vk::GraphicsPipelineCreateInfo`
+/// fields (color-blend-attachment / multisample state) rather than dynamic
+/// state — `VK_EXT_extended_dynamic_state3` is only enabled here for
+/// `rasterization_samples` (see `vk_device.rs`; its other dynamic-blend/A2C
+/// feature bits aren't requested, since they're not reliably supported on
+/// this project's Intel Arc target) — so switching between them means
+/// binding a different `vk::Pipeline`, not just setting dynamic state.
+/// Depth-write for `Blend` is still toggled dynamically
+/// (`cmd_set_depth_write_enable`), since that *is* core dynamic state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PipelineVariant {
+    Opaque,
+    Mask,
+    Blend,
+}
+
+/// Every variant, in the fixed order their sibling pipeline arrays
+/// (`Renderer::pipelines`/`meshlet_pipelines`) and draw order use: opaque and
+/// mask geometry both write depth and are order-independent, so they draw
+/// first; blend draws last, depth-tested but not depth-writing, unsorted.
+const PIPELINE_VARIANTS: [PipelineVariant; 3] =
+    [PipelineVariant::Opaque, PipelineVariant::Mask, PipelineVariant::Blend];
+
+impl PipelineVariant {
+    fn index(self) -> usize {
+        match self {
+            PipelineVariant::Opaque => 0,
+            PipelineVariant::Mask => 1,
+            PipelineVariant::Blend => 2,
+        }
+    }
+
+    fn from_alpha_mode(alpha_mode: u32) -> Self {
+        if alpha_mode == AlphaMode::Mask as u32 {
+            PipelineVariant::Mask
+        } else if alpha_mode == AlphaMode::Blend as u32 {
+            PipelineVariant::Blend
+        } else {
+            PipelineVariant::Opaque
+        }
+    }
+}
+
 /// Upper bound on instances drawn per frame; sizes the per-frame instance buffer.
 const MAX_INSTANCES: usize = 4096;
 /// Upper bound on distinct `StaticMesh`es drawn in a single frame; sizes the
@@ -56,7 +113,10 @@ const MAX_MATERIALS: usize = 256;
 /// frame's `FrameUniforms` slice, the material buffer, and the instance
 /// buffer; all other per-frame data lives in those buffers instead. There is
 /// no per-instance vertex-attribute binding — `vertexMain` indexes the
-/// instance buffer directly (see `geometry.slang`).
+/// instance buffer directly (see `geometry.slang`). The bindless sampler
+/// binding doesn't need a push-constant slot: `main.rs` registers exactly one
+/// real sampler, which always lands in bindless slot 0 (see `Textured`'s
+/// doc comment), so `geometry.slang` reads `gSamplers[0]` directly.
 const PUSH_CONSTANT_SIZE: u32 = 3 * std::mem::size_of::<vk::DeviceAddress>() as u32;
 
 /// Mirrors the `PushConstants` struct in `geometry.slang`: three buffer
@@ -67,6 +127,21 @@ struct PushConstants {
     frame: vk::DeviceAddress,
     materials: vk::DeviceAddress,
     instances: vk::DeviceAddress,
+}
+
+/// The tonemap pass's push constant: the bindless `SampledImage2D` slot for
+/// this frame's HDR resolve view, and the bindless `Sampler` slot to read it
+/// with — both dynamically uniform across the fullscreen triangle's
+/// invocations, unlike `geometry.slang`'s per-instance material textures, so
+/// `tonemap.slang` doesn't need `NonUniformResourceIndex` to index with them.
+const TONEMAP_PUSH_CONSTANT_SIZE: u32 = 2 * std::mem::size_of::<u32>() as u32;
+
+/// Mirrors `tonemap.slang`'s `PushConstants`: `hdrIndex` then `samplerIndex`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TonemapPushConstants {
+    hdr_index: u32,
+    sampler_index: u32,
 }
 
 /// Upper bound on `MeshletMesh` instances drawn per frame; sizes the
@@ -201,14 +276,18 @@ impl GpuBuffer {
     /// `HOST_ACCESS_RANDOM` (rather than `GpuBuffer::create`'s
     /// `HOST_ACCESS_SEQUENTIAL_WRITE`) so VMA prefers cached memory for the
     /// CPU reads `Renderer::poll_capture` does once the copy completes.
-    fn create_readback(allocator: &vk_mem::Allocator, size_bytes: vk::DeviceSize) -> Result<Self, DeviceError> {
+    fn create_readback(
+        allocator: &vk_mem::Allocator,
+        size_bytes: vk::DeviceSize,
+    ) -> Result<Self, DeviceError> {
         let buffer_info = vk::BufferCreateInfo::default()
             .size(size_bytes)
             .usage(vk::BufferUsageFlags::TRANSFER_DST)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let alloc_info = vk_mem::AllocationCreateInfo {
             usage: vk_mem::MemoryUsage::AutoPreferHost,
-            flags: vk_mem::AllocationCreateFlags::MAPPED | vk_mem::AllocationCreateFlags::HOST_ACCESS_RANDOM,
+            flags: vk_mem::AllocationCreateFlags::MAPPED
+                | vk_mem::AllocationCreateFlags::HOST_ACCESS_RANDOM,
             ..Default::default()
         };
 
@@ -259,9 +338,16 @@ struct PendingCapture {
 /// N-1's data.
 pub struct Renderer {
     pipeline_layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
-    vertex_shader: vk::ShaderModule,
-    fragment_shader: vk::ShaderModule,
+    // Indexed by `PipelineVariant::index` — see its doc comment for why this
+    // is three baked pipelines rather than one plus dynamic state.
+    pipelines: [vk::Pipeline; 3],
+
+    // Watches `SHADER_SEARCH_DIR` for `.slang` edits; `poll_shader_reload`
+    // drains `shader_change_rx` once per frame and recompiles+recreates the
+    // pipelines below in place. The watcher itself is never read again after
+    // construction — only kept alive so its background thread keeps running.
+    _shader_watcher: Debouncer<RecommendedWatcher>,
+    shader_change_rx: Receiver<DebounceEventResult>,
 
     color_format: vk::Format,
     sample_count: vk::SampleCountFlags,
@@ -284,15 +370,19 @@ pub struct Renderer {
     hdr_resolve_allocations: Vec<vk_mem::Allocation>,
     hdr_resolve_views: Vec<vk::ImageView>,
 
-    tonemap_vertex_shader: vk::ShaderModule,
-    tonemap_fragment_shader: vk::ShaderModule,
     tonemap_pipeline_layout: vk::PipelineLayout,
     tonemap_pipeline: vk::Pipeline,
-    tonemap_sampler: vk::Sampler,
-    tonemap_descriptor_set_layout: vk::DescriptorSetLayout,
-    tonemap_descriptor_pool: vk::DescriptorPool,
-    // One per frame in flight, each bound to that frame's `hdr_resolve_views` entry.
-    tonemap_descriptor_sets: Vec<vk::DescriptorSet>,
+    // Bindless `Sampler` binding slot (CLAMP_TO_EDGE/NEAREST — a fullscreen
+    // resolve-target sample, not a tiled texture like the geometry pass's
+    // materials), registered once and reused every frame via push constant
+    // rather than a per-pass descriptor set.
+    tonemap_sampler_handle: SamplerHandle,
+    // One bindless `SampledImage2D` slot per frame in flight, each pointing
+    // at that frame's `hdr_resolve_views` entry — kept in sync by `resize`.
+    // Replaces the old per-pass descriptor-set/pool: reading the HDR resolve
+    // target through the same bindless array every other sampled texture
+    // uses, indexed via push constant instead of a separate `vkCmdBindDescriptorSets`.
+    hdr_resolve_bindless_handles: Vec<ImageViewHandle>,
 
     // Set by `request_capture`, consumed by `render`, which starts the actual
     // GPU-side copy; `poll_capture` later reads the result back once safe.
@@ -316,9 +406,10 @@ pub struct Renderer {
     material_buffers: Vec<GpuBuffer>,
     material_addresses: Vec<vk::DeviceAddress>,
 
-    // `None` when the physical device lacks `VK_EXT_mesh_shader`.
+    // `None` when the physical device lacks `VK_EXT_mesh_shader`. Indexed by
+    // `PipelineVariant::index`, same as `pipelines`.
     meshlet_pipeline_layout: Option<vk::PipelineLayout>,
-    meshlet_pipeline: Option<vk::Pipeline>,
+    meshlet_pipelines: Option<[vk::Pipeline; 3]>,
     // Backing storage for one `MeshletInstance` per `MeshletMesh` drawn this
     // frame, one buffer per frame in flight; each instance is reached through
     // a buffer-device-address pointer computed by offsetting
@@ -329,7 +420,7 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(
-        ctx: &VulkanDevice,
+        ctx: &mut VulkanDevice,
         color_format: vk::Format,
         extent: vk::Extent2D,
     ) -> Result<Self, DeviceError> {
@@ -340,19 +431,29 @@ impl Renderer {
 
         let (vertex_spirv, fragment_spirv) =
             compile_shaders(SHADER_MODULE_NAME, VERTEX_ENTRY_POINT, FRAGMENT_ENTRY_POINT)?;
-        let vertex_shader = create_shader_module(device, &vertex_spirv)?;
-        let fragment_shader = create_shader_module(device, &fragment_spirv)?;
 
-        let pipeline_layout = create_pipeline_layout(device)?;
-        let pipeline = create_pipeline(
+        let pipeline_layout = create_pipeline_layout(device, ctx.bindless().layout())?;
+        let pipelines = create_pipeline_variants(
             device,
             pipeline_layout,
-            vertex_shader,
-            fragment_shader,
+            &vertex_spirv,
+            &fragment_spirv,
             HDR_FORMAT,
             sample_count,
             rasterization_samples_dynamic,
         )?;
+
+        let (shader_change_tx, shader_change_rx) = std::sync::mpsc::channel();
+        let mut shader_watcher = new_debouncer(SHADER_RELOAD_DEBOUNCE, shader_change_tx)
+            .map_err(|e| {
+                DeviceError::ShaderCompilation(format!("failed to start shader watcher: {e}"))
+            })?;
+        shader_watcher
+            .watcher()
+            .watch(Path::new(SHADER_SEARCH_DIR), RecursiveMode::NonRecursive)
+            .map_err(|e| {
+                DeviceError::ShaderCompilation(format!("failed to watch shader directory: {e}"))
+            })?;
 
         let mut depth_images = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         let mut depth_allocations = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
@@ -383,50 +484,58 @@ impl Renderer {
             hdr_resolve_views.push(hdr_resolve_view);
         }
 
-        let (tonemap_vertex_spirv, tonemap_fragment_spirv) =
-            compile_shaders(TONEMAP_MODULE_NAME, VERTEX_ENTRY_POINT, FRAGMENT_ENTRY_POINT)?;
-        let tonemap_vertex_shader = create_shader_module(device, &tonemap_vertex_spirv)?;
-        let tonemap_fragment_shader = create_shader_module(device, &tonemap_fragment_spirv)?;
-        let (tonemap_descriptor_set_layout, tonemap_descriptor_pool, tonemap_descriptor_sets, tonemap_sampler) =
-            create_tonemap_descriptor_resources(device)?;
-        for (&descriptor_set, &hdr_resolve_view) in tonemap_descriptor_sets.iter().zip(&hdr_resolve_views) {
-            update_tonemap_descriptor(device, descriptor_set, tonemap_sampler, hdr_resolve_view);
-        }
-        let tonemap_pipeline_layout = create_tonemap_pipeline_layout(device, tonemap_descriptor_set_layout)?;
+        // Bindless registration (`&mut ctx`): must happen with no outstanding
+        // borrow of `ctx.device()`/`ctx.allocator()` alive (both `device`/
+        // `allocator` above are re-borrowed fresh below, for everything after
+        // this point) — see `register_external_image_view`'s doc comment.
+        let tonemap_sampler_handle = ctx.create_sampler(&tonemap_sampler_info())?;
+        let hdr_resolve_bindless_handles: Vec<ImageViewHandle> = hdr_resolve_views
+            .iter()
+            .map(|&view| ctx.register_external_image_view(view, "renderer.hdr_resolve"))
+            .collect();
+
+        let device = ctx.device();
+        let allocator = ctx.allocator();
+        let bindless_layout = ctx.bindless().layout();
+
+        let (tonemap_vertex_spirv, tonemap_fragment_spirv) = compile_shaders(
+            TONEMAP_MODULE_NAME,
+            VERTEX_ENTRY_POINT,
+            FRAGMENT_ENTRY_POINT,
+        )?;
+        let tonemap_pipeline_layout = create_tonemap_pipeline_layout(device, bindless_layout)?;
         let tonemap_pipeline = create_tonemap_pipeline(
             device,
             tonemap_pipeline_layout,
-            tonemap_vertex_shader,
-            tonemap_fragment_shader,
+            &tonemap_vertex_spirv,
+            &tonemap_fragment_spirv,
             color_format,
         )?;
 
         // The meshlet pipeline is additive and optional: skip it entirely
         // when the extension is unsupported, leaving both fields `None`
         // (see `Renderer::render`, which no-ops `MeshletDraw` draws in that case).
-        let (meshlet_pipeline_layout, meshlet_pipeline) =
-            if ctx.mesh_shader().is_some() {
-                let (mesh_spirv, meshlet_fragment_spirv) =
-                    compile_shaders_with_capabilities(
-                        MESHLET_MODULE_NAME,
-                        MESH_ENTRY_POINT,
-                        FRAGMENT_ENTRY_POINT,
-                        &["spirv_1_4", "SPV_EXT_mesh_shader"],
-                    )?;
-                let layout = create_meshlet_pipeline_layout(device)?;
-                let pipeline = create_meshlet_pipeline(
-                    device,
-                    layout,
-                    &mesh_spirv,
-                    &meshlet_fragment_spirv,
-                    HDR_FORMAT,
-                    sample_count,
-                    rasterization_samples_dynamic,
-                )?;
-                (Some(layout), Some(pipeline))
-            } else {
-                (None, None)
-            };
+        let (meshlet_pipeline_layout, meshlet_pipelines) = if ctx.mesh_shader().is_some() {
+            let (mesh_spirv, meshlet_fragment_spirv) = compile_shaders_with_capabilities(
+                MESHLET_MODULE_NAME,
+                MESH_ENTRY_POINT,
+                FRAGMENT_ENTRY_POINT,
+                &["spirv_1_4", "SPV_EXT_mesh_shader"],
+            )?;
+            let layout = create_meshlet_pipeline_layout(device)?;
+            let pipelines = create_meshlet_pipeline_variants(
+                device,
+                layout,
+                &mesh_spirv,
+                &meshlet_fragment_spirv,
+                HDR_FORMAT,
+                sample_count,
+                rasterization_samples_dynamic,
+            )?;
+            (Some(layout), Some(pipelines))
+        } else {
+            (None, None)
+        };
 
         let mut instance_buffers = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         let mut instance_addresses = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
@@ -450,7 +559,8 @@ impl Renderer {
             )?;
             let instance_address_info =
                 vk::BufferDeviceAddressInfo::default().buffer(instance_buffer.buffer);
-            instance_addresses.push(unsafe { device.get_buffer_device_address(&instance_address_info) });
+            instance_addresses
+                .push(unsafe { device.get_buffer_device_address(&instance_address_info) });
             instance_buffers.push(instance_buffer);
 
             indirect_buffers.push(GpuBuffer::create(
@@ -468,7 +578,8 @@ impl Renderer {
             )?;
             let address_info =
                 vk::BufferDeviceAddressInfo::default().buffer(frame_uniform_buffer.buffer);
-            frame_uniform_addresses.push(unsafe { device.get_buffer_device_address(&address_info) });
+            frame_uniform_addresses
+                .push(unsafe { device.get_buffer_device_address(&address_info) });
             frame_uniform_buffers.push(frame_uniform_buffer);
 
             let material_buffer = GpuBuffer::create(
@@ -479,7 +590,8 @@ impl Renderer {
             )?;
             let material_address_info =
                 vk::BufferDeviceAddressInfo::default().buffer(material_buffer.buffer);
-            material_addresses.push(unsafe { device.get_buffer_device_address(&material_address_info) });
+            material_addresses
+                .push(unsafe { device.get_buffer_device_address(&material_address_info) });
             material_buffers.push(material_buffer);
 
             let meshlet_instance_buffer = GpuBuffer::create(
@@ -497,9 +609,9 @@ impl Renderer {
 
         Ok(Self {
             pipeline_layout,
-            pipeline,
-            vertex_shader,
-            fragment_shader,
+            pipelines,
+            _shader_watcher: shader_watcher,
+            shader_change_rx,
             color_format,
             sample_count,
             extent,
@@ -512,14 +624,10 @@ impl Renderer {
             hdr_resolve_images,
             hdr_resolve_allocations,
             hdr_resolve_views,
-            tonemap_vertex_shader,
-            tonemap_fragment_shader,
             tonemap_pipeline_layout,
             tonemap_pipeline,
-            tonemap_sampler,
-            tonemap_descriptor_set_layout,
-            tonemap_descriptor_pool,
-            tonemap_descriptor_sets,
+            tonemap_sampler_handle,
+            hdr_resolve_bindless_handles,
             capture_requested: false,
             pending_capture: None,
             instance_buffers,
@@ -530,16 +638,48 @@ impl Renderer {
             material_buffers,
             material_addresses,
             meshlet_pipeline_layout,
-            meshlet_pipeline,
+            meshlet_pipelines,
             meshlet_instance_buffers,
             meshlet_instance_addresses,
         })
     }
 
-    pub fn resize(&mut self, ctx: &VulkanDevice, extent: vk::Extent2D) -> Result<(), DeviceError> {
-        if extent == self.extent {
+    pub fn sample_count(&self) -> vk::SampleCountFlags {
+        self.sample_count
+    }
+
+    /// Recreates the depth/MSAA color targets at `sample_count`, leaving the
+    /// HDR resolve target untouched (it's always single-sample, so it
+    /// doesn't depend on this). Mirrors `resize`'s recreate-in-place
+    /// approach, but only for the two targets that actually vary with
+    /// sample count.
+    ///
+    /// Requires `VK_EXT_extended_dynamic_state3`: without it, sample count is
+    /// baked into the geometry/meshlet pipelines at creation time, and
+    /// switching it here without rebuilding those pipelines would leave them
+    /// mismatched with the new targets.
+    pub fn on_sample_count_change(
+        &mut self,
+        ctx: &mut VulkanDevice,
+        sample_count: vk::SampleCountFlags,
+    ) -> Result<(), DeviceError> {
+        log::info!(
+            "Changing msaa from {} to {}",
+            self.sample_count().as_raw(),
+            sample_count.as_raw()
+        );
+
+        if sample_count == self.sample_count {
             return Ok(());
         }
+        if ctx.extended_dynamic_state3().is_none() {
+            return Err(DeviceError::InvalidArgument);
+        }
+
+        // Same race as `resize`: a frame still in flight reading the old
+        // depth/MSAA images can't be allowed to overlap their destruction.
+        ctx.wait_idle()?;
+
         let device = ctx.device();
         let allocator = ctx.allocator();
 
@@ -548,9 +688,68 @@ impl Renderer {
                 device.destroy_image_view(self.depth_views[i], None);
                 allocator.destroy_image(self.depth_images[i], &mut self.depth_allocations[i]);
                 device.destroy_image_view(self.msaa_color_views[i], None);
-                allocator.destroy_image(self.msaa_color_images[i], &mut self.msaa_color_allocations[i]);
+                allocator.destroy_image(
+                    self.msaa_color_images[i],
+                    &mut self.msaa_color_allocations[i],
+                );
+            }
+        }
+
+        for i in 0..MAX_FRAMES_IN_FLIGHT {
+            let (depth_image, depth_allocation, depth_view) =
+                create_depth_target(device, allocator, self.extent, sample_count)?;
+            let (msaa_color_image, msaa_color_allocation, msaa_color_view) =
+                create_color_target(device, allocator, self.extent, HDR_FORMAT, sample_count)?;
+
+            self.depth_images[i] = depth_image;
+            self.depth_allocations[i] = depth_allocation;
+            self.depth_views[i] = depth_view;
+            self.msaa_color_images[i] = msaa_color_image;
+            self.msaa_color_allocations[i] = msaa_color_allocation;
+            self.msaa_color_views[i] = msaa_color_view;
+        }
+
+        ctx.set_msaa_samples(sample_count);
+        self.sample_count = sample_count;
+
+        Ok(())
+    }
+
+    pub fn resize(
+        &mut self,
+        ctx: &mut VulkanDevice,
+        extent: vk::Extent2D,
+    ) -> Result<(), DeviceError> {
+        if extent == self.extent {
+            return Ok(());
+        }
+
+        // The depth/MSAA/HDR-resolve images below are destroyed and
+        // recreated unconditionally; without this wait, a frame still
+        // in flight (reading the *old* images, or sampling through the
+        // bindless slot this function is about to repoint) races the
+        // destroy/recreate, which reads as exactly the kind of
+        // structured-content-plus-noise corruption a resize can otherwise
+        // produce.
+        ctx.wait_idle()?;
+
+        let device = ctx.device();
+        let allocator = ctx.allocator();
+
+        unsafe {
+            for i in 0..MAX_FRAMES_IN_FLIGHT {
+                device.destroy_image_view(self.depth_views[i], None);
+                allocator.destroy_image(self.depth_images[i], &mut self.depth_allocations[i]);
+                device.destroy_image_view(self.msaa_color_views[i], None);
+                allocator.destroy_image(
+                    self.msaa_color_images[i],
+                    &mut self.msaa_color_allocations[i],
+                );
                 device.destroy_image_view(self.hdr_resolve_views[i], None);
-                allocator.destroy_image(self.hdr_resolve_images[i], &mut self.hdr_resolve_allocations[i]);
+                allocator.destroy_image(
+                    self.hdr_resolve_images[i],
+                    &mut self.hdr_resolve_allocations[i],
+                );
             }
         }
 
@@ -561,11 +760,10 @@ impl Renderer {
                 create_color_target(device, allocator, extent, HDR_FORMAT, self.sample_count)?;
             let (hdr_resolve_image, hdr_resolve_allocation, hdr_resolve_view) =
                 create_hdr_resolve_target(device, allocator, extent)?;
-            update_tonemap_descriptor(
-                device,
-                self.tonemap_descriptor_sets[i],
-                self.tonemap_sampler,
+            ctx.bindless().write_sampled_image_2d(
+                self.hdr_resolve_bindless_handles[i],
                 hdr_resolve_view,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
 
             self.depth_images[i] = depth_image;
@@ -579,6 +777,131 @@ impl Renderer {
             self.hdr_resolve_views[i] = hdr_resolve_view;
         }
         self.extent = extent;
+
+        Ok(())
+    }
+
+    /// Drains the shader-directory watcher and, if any `.slang` file changed,
+    /// recompiles and recreates the geometry/tonemap/meshlet pipelines in
+    /// place. Call once per frame from the render loop. A compile or pipeline
+    /// error is logged and otherwise ignored — the whole point of hot reload
+    /// is that a bad edit doesn't crash the running app, it just leaves the
+    /// previous pipelines bound until the next successful save.
+    pub fn poll_shader_reload(&mut self, ctx: &mut VulkanDevice) -> Result<(), DeviceError> {
+        let mut changed = false;
+        while let Ok(result) = self.shader_change_rx.try_recv() {
+            match result {
+                Ok(events) => {
+                    changed |= events.iter().any(|event| {
+                        event.path.extension().and_then(|ext| ext.to_str()) == Some("slang")
+                    });
+                }
+                Err(error) => {
+                    log::error!("shader watcher error: {error}");
+                }
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+
+        log::info!("shader source changed, recompiling pipelines");
+        self.reload_pipelines(ctx)
+    }
+
+    /// Recompiles every Slang module and recreates the pipelines that read
+    /// from them, reusing the existing pipeline layouts (the push-constant/
+    /// descriptor-set ABI doesn't change on a shader edit) and the
+    /// `color_format`/`sample_count` this `Renderer` already tracks. Mirrors
+    /// `on_sample_count_change`'s wait-then-destroy-then-recreate shape.
+    fn reload_pipelines(&mut self, ctx: &mut VulkanDevice) -> Result<(), DeviceError> {
+        let rasterization_samples_dynamic = ctx.extended_dynamic_state3().is_some();
+
+        let (vertex_spirv, fragment_spirv) =
+            match compile_shaders(SHADER_MODULE_NAME, VERTEX_ENTRY_POINT, FRAGMENT_ENTRY_POINT) {
+                Ok(spirv) => spirv,
+                Err(e) => {
+                    log::error!("shader hot-reload: {SHADER_MODULE_NAME} compile failed: {e}");
+                    return Ok(());
+                }
+            };
+        let (tonemap_vertex_spirv, tonemap_fragment_spirv) = match compile_shaders(
+            TONEMAP_MODULE_NAME,
+            VERTEX_ENTRY_POINT,
+            FRAGMENT_ENTRY_POINT,
+        ) {
+            Ok(spirv) => spirv,
+            Err(e) => {
+                log::error!("shader hot-reload: {TONEMAP_MODULE_NAME} compile failed: {e}");
+                return Ok(());
+            }
+        };
+        let meshlet_spirv = if ctx.mesh_shader().is_some() {
+            match compile_shaders_with_capabilities(
+                MESHLET_MODULE_NAME,
+                MESH_ENTRY_POINT,
+                FRAGMENT_ENTRY_POINT,
+                &["spirv_1_4", "SPV_EXT_mesh_shader"],
+            ) {
+                Ok(spirv) => Some(spirv),
+                Err(e) => {
+                    log::error!("shader hot-reload: {MESHLET_MODULE_NAME} compile failed: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // Same race as `resize`/`on_sample_count_change`: a frame still in
+        // flight referencing the old pipelines can't be allowed to overlap
+        // their destruction.
+        ctx.wait_idle()?;
+        let device = ctx.device();
+
+        unsafe {
+            for pipeline in self.pipelines {
+                device.destroy_pipeline(pipeline, None);
+            }
+            device.destroy_pipeline(self.tonemap_pipeline, None);
+        }
+        self.pipelines = create_pipeline_variants(
+            device,
+            self.pipeline_layout,
+            &vertex_spirv,
+            &fragment_spirv,
+            HDR_FORMAT,
+            self.sample_count,
+            rasterization_samples_dynamic,
+        )?;
+        self.tonemap_pipeline = create_tonemap_pipeline(
+            device,
+            self.tonemap_pipeline_layout,
+            &tonemap_vertex_spirv,
+            &tonemap_fragment_spirv,
+            self.color_format,
+        )?;
+
+        if let (Some(meshlet_spirv), Some(layout)) = (meshlet_spirv, self.meshlet_pipeline_layout)
+        {
+            let (mesh_spirv, meshlet_fragment_spirv) = meshlet_spirv;
+            if let Some(old_pipelines) = self.meshlet_pipelines {
+                unsafe {
+                    for pipeline in old_pipelines {
+                        device.destroy_pipeline(pipeline, None);
+                    }
+                }
+            }
+            self.meshlet_pipelines = Some(create_meshlet_pipeline_variants(
+                device,
+                layout,
+                &mesh_spirv,
+                &meshlet_fragment_spirv,
+                HDR_FORMAT,
+                self.sample_count,
+                rasterization_samples_dynamic,
+            )?);
+        }
 
         Ok(())
     }
@@ -601,7 +924,11 @@ impl Renderer {
     /// it cycles back to this slot, before returning the frame this method is
     /// called with. This never issues its own GPU wait, so it can't stall or
     /// deadlock the render loop.
-    pub fn poll_capture(&mut self, allocator: &vk_mem::Allocator, frame_index: usize) -> Option<CapturedFrame> {
+    pub fn poll_capture(
+        &mut self,
+        allocator: &vk_mem::Allocator,
+        frame_index: usize,
+    ) -> Option<CapturedFrame> {
         let pending = self.pending_capture.as_ref()?;
         if pending.frame_index != frame_index {
             return None;
@@ -635,11 +962,27 @@ impl Renderer {
         let device = ctx.device();
         let command_buffer = ctx.command_buffer(frame.frame_index);
 
+        // Fetched up front (rather than after gathering, as before) so the
+        // gather loops below can resolve each instance's `PipelineVariant`
+        // from its material's `alpha_mode`.
+        let materials = ctx.gpu_context().materials();
+
+        let resolve_variant = |material_index: u32| {
+            materials
+                .get(material_index as usize)
+                .map(|material| PipelineVariant::from_alpha_mode(material.alpha_mode))
+                .unwrap_or(PipelineVariant::Opaque)
+        };
+
         // Group entities by the StaticMesh they reference (keyed on its buffer
-        // offsets, since StaticMesh itself isn't Hash/Eq), so every distinct
-        // mesh drawn this frame gets one contiguous instance range and one
-        // DrawIndexedIndirectCommand.
-        let mut groups: HashMap<(u32, u32), (StaticMesh, Vec<InstanceData>)> = HashMap::new();
+        // offsets, since StaticMesh itself isn't Hash/Eq) and by
+        // `PipelineVariant`, so every distinct (mesh, variant) pair drawn this
+        // frame gets one contiguous instance range and one
+        // DrawIndexedIndirectCommand — instances of the same mesh with
+        // different alpha modes (e.g. an opaque and a cutout material sharing
+        // one mesh) end up in separate draws bound to separate pipelines.
+        let mut groups: HashMap<(u32, u32, PipelineVariant), (StaticMesh, Vec<InstanceData>)> =
+            HashMap::new();
         let mut total_instances = 0usize;
         'gather: for (transform, mesh, material_override) in scene
             .world
@@ -652,55 +995,101 @@ impl Renderer {
             let material_index = material_override
                 .map(|override_| override_.0)
                 .unwrap_or(mesh.0.material_index);
+            let variant = resolve_variant(material_index);
             groups
-                .entry((mesh.0.base_vertex, mesh.0.first_index))
+                .entry((mesh.0.base_vertex, mesh.0.first_index, variant))
                 .or_insert_with(|| (mesh.0, Vec::new()))
                 .1
                 .push(InstanceData::from_model(transform.0, material_index));
             total_instances += 1;
         }
 
+        // Split `groups` by variant (preserving the fixed `PIPELINE_VARIANTS`
+        // order: Opaque, Mask, Blend), so opaque/mask draws — both
+        // depth-writing and order-independent — happen before the unsorted
+        // Blend draws.
+        let mut groups_by_variant: [Vec<(StaticMesh, Vec<InstanceData>)>; 3] =
+            [Vec::new(), Vec::new(), Vec::new()];
+        for ((_, _, variant), value) in groups {
+            groups_by_variant[variant.index()].push(value);
+        }
+
         let mut instances: Vec<InstanceData> = Vec::with_capacity(total_instances);
-        let mut indirect_commands: Vec<vk::DrawIndexedIndirectCommand> =
-            Vec::with_capacity(groups.len().min(MAX_MESH_DRAWS));
-        for (static_mesh, group_instances) in groups.into_values().take(MAX_MESH_DRAWS) {
-            let first_instance = instances.len() as u32;
-            let instance_count = group_instances.len() as u32;
-            instances.extend(group_instances);
-            indirect_commands.push(vk::DrawIndexedIndirectCommand {
-                index_count: static_mesh.index_count,
-                instance_count,
-                first_index: static_mesh.first_index,
-                vertex_offset: static_mesh.base_vertex as i32,
-                first_instance,
-            });
+        let mut indirect_commands: Vec<vk::DrawIndexedIndirectCommand> = Vec::new();
+        // (first_command_index, command_count) per `PipelineVariant::index`,
+        // into `indirect_commands` — the ranges `Renderer::render`'s draw loop
+        // issues one `cmd_draw_indexed_indirect` per.
+        let mut variant_draw_ranges: [(u32, u32); 3] = [(0, 0); 3];
+        for variant in PIPELINE_VARIANTS {
+            let range_start = indirect_commands.len();
+            for (static_mesh, group_instances) in groups_by_variant[variant.index()].drain(..) {
+                if indirect_commands.len() >= MAX_MESH_DRAWS {
+                    break;
+                }
+                let first_instance = instances.len() as u32;
+                let instance_count = group_instances.len() as u32;
+                instances.extend(group_instances);
+                indirect_commands.push(vk::DrawIndexedIndirectCommand {
+                    index_count: static_mesh.index_count,
+                    instance_count,
+                    first_index: static_mesh.first_index,
+                    vertex_offset: static_mesh.base_vertex as i32,
+                    first_instance,
+                });
+            }
+            let range_end = indirect_commands.len();
+            variant_draw_ranges[variant.index()] =
+                (range_start as u32, (range_end - range_start) as u32);
         }
 
         // Gathered independently of the classic `Mesh` query above: each
         // `MeshletMesh` becomes its own non-indirect `cmd_draw_mesh_tasks`
-        // call (see the batching note on `MAX_MESHLET_DRAWS`), so there's no
-        // grouping step to mirror the classic path's `groups` map.
-        let mut meshlet_instances: Vec<MeshletInstance> = Vec::new();
-        let mut meshlet_draws: Vec<MeshletStaticMesh> = Vec::new();
-        if self.meshlet_pipeline.is_some() {
+        // call (see the batching note on `MAX_MESHLET_DRAWS`). Bucketed by
+        // `PipelineVariant` first (mirroring the classic path), then
+        // flattened back into one `(MeshletInstance, MeshletStaticMesh)`
+        // pair per draw, in `PIPELINE_VARIANTS` order — `meshlet_instances[i]`
+        // and `meshlet_draws[i]` must stay index-aligned, since the draw loop
+        // below addresses each draw's instance by flat index into the GPU
+        // buffer written from `meshlet_instances`.
+        let mut meshlet_gather_by_variant: [Vec<(MeshletInstance, MeshletStaticMesh)>; 3] =
+            [Vec::new(), Vec::new(), Vec::new()];
+        let mut meshlet_gather_count = 0usize;
+        if self.meshlet_pipelines.is_some() {
             'meshlet_gather: for (transform, mesh, material_override) in scene
                 .world
                 .query::<(&Transform, &MeshletDraw, Option<&MaterialOverride>)>()
                 .iter()
             {
-                if meshlet_instances.len() >= MAX_MESHLET_DRAWS {
+                if meshlet_gather_count >= MAX_MESHLET_DRAWS {
                     break 'meshlet_gather;
                 }
                 let material_index = material_override
                     .map(|override_| override_.0)
                     .unwrap_or(mesh.0.material_index);
-                meshlet_instances.push(MeshletInstance::from_model(
+                let variant = resolve_variant(material_index);
+                let instance = MeshletInstance::from_model(
                     transform.0,
                     material_index,
                     mesh.0.meshlet_offset,
-                ));
-                meshlet_draws.push(mesh.0);
+                );
+                meshlet_gather_by_variant[variant.index()].push((instance, mesh.0));
+                meshlet_gather_count += 1;
             }
+        }
+        let mut meshlet_instances: Vec<MeshletInstance> = Vec::with_capacity(meshlet_gather_count);
+        let mut meshlet_draws: Vec<MeshletStaticMesh> = Vec::with_capacity(meshlet_gather_count);
+        // (first_draw_index, draw_count) per `PipelineVariant::index`, into
+        // `meshlet_draws`/`meshlet_instances` — mirrors `variant_draw_ranges`.
+        let mut meshlet_variant_ranges: [(u32, u32); 3] = [(0, 0); 3];
+        for variant in PIPELINE_VARIANTS {
+            let range_start = meshlet_draws.len();
+            for (instance, static_mesh) in meshlet_gather_by_variant[variant.index()].drain(..) {
+                meshlet_instances.push(instance);
+                meshlet_draws.push(static_mesh);
+            }
+            let range_end = meshlet_draws.len();
+            meshlet_variant_ranges[variant.index()] =
+                (range_start as u32, (range_end - range_start) as u32);
         }
 
         let aspect = extent.width as f32 / extent.height.max(1) as f32;
@@ -711,7 +1100,6 @@ impl Renderer {
             time_seconds,
             delta_seconds,
         };
-        let materials = ctx.gpu_context().materials();
         let material_count = materials.len().min(MAX_MATERIALS);
 
         unsafe {
@@ -720,7 +1108,8 @@ impl Renderer {
                 indirect_commands.as_ptr() as *const u8,
                 indirect_commands.len() * std::mem::size_of::<vk::DrawIndexedIndirectCommand>(),
             ));
-            self.frame_uniform_buffers[frame.frame_index].write(bytemuck::bytes_of(&frame_uniforms));
+            self.frame_uniform_buffers[frame.frame_index]
+                .write(bytemuck::bytes_of(&frame_uniforms));
             self.material_buffers[frame.frame_index]
                 .write(bytemuck::cast_slice(&materials[..material_count]));
             if !meshlet_instances.is_empty() {
@@ -848,7 +1237,24 @@ impl Renderer {
                 .depth_attachment(&depth_attachment);
             device.cmd_begin_rendering(command_buffer, &rendering_info);
 
-            device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            // Bound up front so the shared dynamic state below (and the
+            // bindless/push-constant/vertex-buffer setup that follows) has a
+            // pipeline to apply to; the draw loop further down rebinds the
+            // matching `PipelineVariant` pipeline per range. All three
+            // variants declare the identical dynamic-state list, so
+            // rebinding mid-pass doesn't invalidate anything set here.
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipelines[PipelineVariant::Opaque.index()],
+            );
+            ctx.bindless().bind(
+                device,
+                command_buffer,
+                self.pipeline_layout,
+                vk::PipelineBindPoint::GRAPHICS,
+                0,
+            );
 
             // Each face in `cube()` is wound consistently clockwise as seen from
             // outside (audited via the cross product of its first two edges vs.
@@ -924,15 +1330,37 @@ impl Renderer {
             // reaches `InstanceData` via the `instances` push-constant
             // pointer above, indexed by `SV_InstanceID` + `BaseInstance`.
             device.cmd_bind_vertex_buffers(command_buffer, 0, &[static_vertex_buffer], &[0]);
-            device.cmd_bind_index_buffer(command_buffer, static_index_buffer, 0, vk::IndexType::UINT16);
+            device.cmd_bind_index_buffer(
+                command_buffer,
+                static_index_buffer,
+                0,
+                vk::IndexType::UINT16,
+            );
 
-            if !indirect_commands.is_empty() {
+            // Opaque and Mask draw first (both depth-writing, order-
+            // independent); Blend draws last, depth-tested but not
+            // depth-writing, unsorted (see `PIPELINE_VARIANTS`'s doc comment).
+            let indirect_command_size = std::mem::size_of::<vk::DrawIndexedIndirectCommand>();
+            for variant in PIPELINE_VARIANTS {
+                let (first_command, command_count) = variant_draw_ranges[variant.index()];
+                if command_count == 0 {
+                    continue;
+                }
+                device.cmd_bind_pipeline(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pipelines[variant.index()],
+                );
+                device.cmd_set_depth_write_enable(
+                    command_buffer,
+                    variant != PipelineVariant::Blend,
+                );
                 device.cmd_draw_indexed_indirect(
                     command_buffer,
                     self.indirect_buffers[frame.frame_index].buffer,
-                    0,
-                    indirect_commands.len() as u32,
-                    std::mem::size_of::<vk::DrawIndexedIndirectCommand>() as u32,
+                    first_command as u64 * indirect_command_size as u64,
+                    command_count,
+                    indirect_command_size as u32,
                 );
             }
 
@@ -949,7 +1377,8 @@ impl Renderer {
                 .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
                 .dst_access_mask(
-                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::COLOR_ATTACHMENT_READ,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags2::COLOR_ATTACHMENT_READ,
                 )
                 .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -1014,8 +1443,8 @@ impl Renderer {
                 .depth_attachment(&meshlet_depth_attachment);
             device.cmd_begin_rendering(command_buffer, &meshlet_rendering_info);
 
-            if let (Some(meshlet_pipeline), Some(meshlet_pipeline_layout)) =
-                (self.meshlet_pipeline, self.meshlet_pipeline_layout)
+            if let (Some(meshlet_pipelines), Some(meshlet_pipeline_layout)) =
+                (self.meshlet_pipelines, self.meshlet_pipeline_layout)
             {
                 if !meshlet_draws.is_empty() {
                     let mesh_shader = ctx
@@ -1026,26 +1455,33 @@ impl Renderer {
                         buffer_device_address(device, buffer_pool, gpu_context.vertex_buffer());
                     let meshlet_address =
                         buffer_device_address(device, buffer_pool, gpu_context.meshlet_buffer());
-                    let meshlet_vertex_address =
-                        buffer_device_address(device, buffer_pool, gpu_context.meshlet_vertex_buffer());
+                    let meshlet_vertex_address = buffer_device_address(
+                        device,
+                        buffer_pool,
+                        gpu_context.meshlet_vertex_buffer(),
+                    );
                     let meshlet_triangle_address = buffer_device_address(
                         device,
                         buffer_pool,
                         gpu_context.meshlet_triangle_buffer(),
                     );
-                    let instance_stride = std::mem::size_of::<MeshletInstance>() as vk::DeviceAddress;
+                    let instance_stride =
+                        std::mem::size_of::<MeshletInstance>() as vk::DeviceAddress;
                     let instance_base_address = self.meshlet_instance_addresses[frame.frame_index];
 
+                    // Bound up front (Opaque variant); rebound per range below,
+                    // same reasoning as the classic pass's initial bind.
                     device.cmd_bind_pipeline(
                         command_buffer,
                         vk::PipelineBindPoint::GRAPHICS,
-                        meshlet_pipeline,
+                        meshlet_pipelines[PipelineVariant::Opaque.index()],
                     );
                     device.cmd_set_cull_mode(command_buffer, vk::CullModeFlags::BACK);
                     device.cmd_set_front_face(command_buffer, vk::FrontFace::COUNTER_CLOCKWISE);
                     device.cmd_set_depth_test_enable(command_buffer, true);
                     device.cmd_set_depth_write_enable(command_buffer, true);
-                    device.cmd_set_depth_compare_op(command_buffer, vk::CompareOp::GREATER_OR_EQUAL);
+                    device
+                        .cmd_set_depth_compare_op(command_buffer, vk::CompareOp::GREATER_OR_EQUAL);
                     device.cmd_set_depth_bounds_test_enable(command_buffer, false);
                     device.cmd_set_stencil_test_enable(command_buffer, false);
                     device.cmd_set_depth_bias_enable(command_buffer, false);
@@ -1056,28 +1492,51 @@ impl Renderer {
                     device.cmd_set_viewport(command_buffer, 0, std::slice::from_ref(&viewport));
                     device.cmd_set_scissor(command_buffer, 0, std::slice::from_ref(&scissor));
 
-                    for (i, mesh) in meshlet_draws.iter().enumerate() {
-                        let push_constants = MeshletPushConstants {
-                            frame: self.frame_uniform_addresses[frame.frame_index],
-                            materials: self.material_addresses[frame.frame_index],
-                            vertices: vertex_address,
-                            meshlets: meshlet_address,
-                            meshlet_vertices: meshlet_vertex_address,
-                            meshlet_triangles: meshlet_triangle_address,
-                            instance: instance_base_address + i as vk::DeviceAddress * instance_stride,
-                        };
-                        device.cmd_push_constants(
+                    // Opaque and Mask draw first, Blend last — mirrors the
+                    // classic pass's draw-order rationale exactly.
+                    for variant in PIPELINE_VARIANTS {
+                        let (first_draw, draw_count) = meshlet_variant_ranges[variant.index()];
+                        if draw_count == 0 {
+                            continue;
+                        }
+                        device.cmd_bind_pipeline(
                             command_buffer,
-                            meshlet_pipeline_layout,
-                            vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT,
-                            0,
-                            bytemuck::bytes_of(&push_constants),
+                            vk::PipelineBindPoint::GRAPHICS,
+                            meshlet_pipelines[variant.index()],
                         );
-                        mesh_shader.cmd_draw_mesh_tasks(command_buffer, mesh.meshlet_count, 1, 1);
+                        device.cmd_set_depth_write_enable(
+                            command_buffer,
+                            variant != PipelineVariant::Blend,
+                        );
+                        for i in first_draw..first_draw + draw_count {
+                            let mesh = &meshlet_draws[i as usize];
+                            let push_constants = MeshletPushConstants {
+                                frame: self.frame_uniform_addresses[frame.frame_index],
+                                materials: self.material_addresses[frame.frame_index],
+                                vertices: vertex_address,
+                                meshlets: meshlet_address,
+                                meshlet_vertices: meshlet_vertex_address,
+                                meshlet_triangles: meshlet_triangle_address,
+                                instance: instance_base_address
+                                    + i as vk::DeviceAddress * instance_stride,
+                            };
+                            device.cmd_push_constants(
+                                command_buffer,
+                                meshlet_pipeline_layout,
+                                vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT,
+                                0,
+                                bytemuck::bytes_of(&push_constants),
+                            );
+                            mesh_shader.cmd_draw_mesh_tasks(
+                                command_buffer,
+                                mesh.meshlet_count,
+                                1,
+                                1,
+                            );
+                        }
                     }
                 }
             }
-
             device.cmd_end_rendering(command_buffer);
 
             // The geometry pass finished resolving into the HDR target; make it
@@ -1110,14 +1569,28 @@ impl Renderer {
                 .layer_count(1)
                 .color_attachments(std::slice::from_ref(&tonemap_color_attachment));
             device.cmd_begin_rendering(command_buffer, &tonemap_rendering_info);
-            device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, self.tonemap_pipeline);
-            device.cmd_bind_descriptor_sets(
+            device.cmd_bind_pipeline(
                 command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
+                self.tonemap_pipeline,
+            );
+            ctx.bindless().bind(
+                device,
+                command_buffer,
                 self.tonemap_pipeline_layout,
+                vk::PipelineBindPoint::GRAPHICS,
                 0,
-                std::slice::from_ref(&self.tonemap_descriptor_sets[frame.frame_index]),
-                &[],
+            );
+            let tonemap_push_constants = TonemapPushConstants {
+                hdr_index: self.hdr_resolve_bindless_handles[frame.frame_index].index(),
+                sampler_index: self.tonemap_sampler_handle.index(),
+            };
+            device.cmd_push_constants(
+                command_buffer,
+                self.tonemap_pipeline_layout,
+                vk::ShaderStageFlags::FRAGMENT,
+                0,
+                bytemuck::bytes_of(&tonemap_push_constants),
             );
             device.cmd_draw(command_buffer, FULLSCREEN_TRIANGLE_VERTEX_COUNT, 1, 0, 0);
             device.cmd_end_rendering(command_buffer);
@@ -1210,7 +1683,12 @@ impl Renderer {
     /// Transitions `image` (the swapchain image) from `COLOR_ATTACHMENT_OPTIMAL`
     /// to `PRESENT_SRC_KHR`, the ordinary end-of-frame path when no screenshot
     /// copy is being inserted this frame.
-    fn present_barrier(&self, device: &ash::Device, command_buffer: vk::CommandBuffer, image: vk::Image) {
+    fn present_barrier(
+        &self,
+        device: &ash::Device,
+        command_buffer: vk::CommandBuffer,
+        image: vk::Image,
+    ) {
         let present_barrier = vk::ImageMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
             .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
@@ -1229,7 +1707,15 @@ impl Renderer {
         }
     }
 
-    pub fn destroy(&mut self, ctx: &VulkanDevice) {
+    pub fn destroy(&mut self, ctx: &mut VulkanDevice) {
+        // Bindless teardown (`&mut ctx`) first, before `device`/`allocator`
+        // borrow `ctx` immutably for the rest of this function — same
+        // ordering constraint as `Renderer::new`.
+        for &handle in &self.hdr_resolve_bindless_handles {
+            ctx.unregister_external_image_view(handle);
+        }
+        ctx.destroy_sampler(self.tonemap_sampler_handle);
+
         let device = ctx.device();
         let allocator = ctx.allocator();
 
@@ -1254,8 +1740,10 @@ impl Renderer {
                 buffer.destroy(allocator);
             }
 
-            if let Some(pipeline) = self.meshlet_pipeline {
-                device.destroy_pipeline(pipeline, None);
+            if let Some(pipelines) = self.meshlet_pipelines {
+                for pipeline in pipelines {
+                    device.destroy_pipeline(pipeline, None);
+                }
             }
             if let Some(layout) = self.meshlet_pipeline_layout {
                 device.destroy_pipeline_layout(layout, None);
@@ -1265,23 +1753,24 @@ impl Renderer {
                 device.destroy_image_view(self.depth_views[i], None);
                 allocator.destroy_image(self.depth_images[i], &mut self.depth_allocations[i]);
                 device.destroy_image_view(self.msaa_color_views[i], None);
-                allocator.destroy_image(self.msaa_color_images[i], &mut self.msaa_color_allocations[i]);
+                allocator.destroy_image(
+                    self.msaa_color_images[i],
+                    &mut self.msaa_color_allocations[i],
+                );
                 device.destroy_image_view(self.hdr_resolve_views[i], None);
-                allocator.destroy_image(self.hdr_resolve_images[i], &mut self.hdr_resolve_allocations[i]);
+                allocator.destroy_image(
+                    self.hdr_resolve_images[i],
+                    &mut self.hdr_resolve_allocations[i],
+                );
             }
 
             device.destroy_pipeline(self.tonemap_pipeline, None);
             device.destroy_pipeline_layout(self.tonemap_pipeline_layout, None);
-            device.destroy_shader_module(self.tonemap_vertex_shader, None);
-            device.destroy_shader_module(self.tonemap_fragment_shader, None);
-            device.destroy_descriptor_pool(self.tonemap_descriptor_pool, None);
-            device.destroy_descriptor_set_layout(self.tonemap_descriptor_set_layout, None);
-            device.destroy_sampler(self.tonemap_sampler, None);
 
-            device.destroy_pipeline(self.pipeline, None);
+            for pipeline in self.pipelines {
+                device.destroy_pipeline(pipeline, None);
+            }
             device.destroy_pipeline_layout(self.pipeline_layout, None);
-            device.destroy_shader_module(self.vertex_shader, None);
-            device.destroy_shader_module(self.fragment_shader, None);
         }
     }
 }
@@ -1314,8 +1803,11 @@ fn compile_shaders_with_capabilities(
     fragment_entry_point: &str,
     extra_capabilities: &[&str],
 ) -> Result<(Vec<u8>, Vec<u8>), DeviceError> {
-    let global_session = shader_slang::GlobalSession::new()
-        .ok_or_else(|| DeviceError::ShaderCompilation("failed to create Slang global session; is the Slang compiler installed?".into()))?;
+    let global_session = shader_slang::GlobalSession::new().ok_or_else(|| {
+        DeviceError::ShaderCompilation(
+            "failed to create Slang global session; is the Slang compiler installed?".into(),
+        )
+    })?;
 
     // Scalar layout so every struct reached through a buffer-device-address
     // pointer (`FrameUniforms`, `Material`, `InstanceData`, ...) packs
@@ -1358,9 +1850,7 @@ fn compile_shaders_with_capabilities(
     let fragment_entry = module
         .find_entry_point_by_name(fragment_entry_point)
         .ok_or_else(|| {
-            DeviceError::ShaderCompilation(format!(
-                "entry point not found: {fragment_entry_point}"
-            ))
+            DeviceError::ShaderCompilation(format!("entry point not found: {fragment_entry_point}"))
         })?;
 
     let program = session
@@ -1382,7 +1872,10 @@ fn compile_shaders_with_capabilities(
         .entry_point_code(1, 0)
         .map_err(|e| DeviceError::ShaderCompilation(e.to_string()))?;
 
-    Ok((vertex_code.as_slice().to_vec(), fragment_code.as_slice().to_vec()))
+    Ok((
+        vertex_code.as_slice().to_vec(),
+        fragment_code.as_slice().to_vec(),
+    ))
 }
 
 fn session_desc_to_session<'a>(
@@ -1404,12 +1897,6 @@ fn spirv_to_words(spirv_bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-fn create_shader_module(device: &ash::Device, spirv_bytes: &[u8]) -> Result<vk::ShaderModule, DeviceError> {
-    let code = spirv_to_words(spirv_bytes);
-    let create_info = vk::ShaderModuleCreateInfo::default().code(&code);
-    unsafe { device.create_shader_module(&create_info, None) }.map_err(DeviceError::PipelineCreation)
-}
-
 /// Resolves `handle`'s current buffer-device-address. Called once per frame
 /// (not cached) since `GpuContext`'s shared buffers can reallocate as meshes
 /// are registered, which would invalidate a stale address.
@@ -1427,39 +1914,84 @@ fn buffer_device_address(
     unsafe { device.get_buffer_device_address(&address_info) }
 }
 
-fn create_pipeline_layout(device: &ash::Device) -> Result<vk::PipelineLayout, DeviceError> {
+/// `bindless_layout` becomes set 0 of this pipeline layout, letting
+/// `vertexMain`/`fragmentMain` sample `gTextures[]`/`gSamplers[]` — see
+/// `BindlessDescriptors::bind`, called once per frame in `Renderer::render`
+/// to actually bind the descriptor buffer this layout expects at set 0.
+fn create_pipeline_layout(
+    device: &ash::Device,
+    bindless_layout: vk::DescriptorSetLayout,
+) -> Result<vk::PipelineLayout, DeviceError> {
     let push_constant_range = vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
         .offset(0)
         .size(PUSH_CONSTANT_SIZE);
 
     let create_info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(std::slice::from_ref(&bindless_layout))
         .push_constant_ranges(std::slice::from_ref(&push_constant_range));
 
-    unsafe { device.create_pipeline_layout(&create_info, None) }.map_err(DeviceError::PipelineCreation)
+    unsafe { device.create_pipeline_layout(&create_info, None) }
+        .map_err(DeviceError::PipelineCreation)
+}
+
+/// The only per-`PipelineVariant` difference in color-blend state: `Blend`
+/// gets straight (non-premultiplied) `SRC_ALPHA`/`ONE_MINUS_SRC_ALPHA` output
+/// blending; `Opaque`/`Mask` both write straight through (mask's coverage is
+/// handled by alpha-to-coverage plus the shader's `discard`, not blending).
+/// Shared between `create_pipeline` and `create_meshlet_pipeline` so the two
+/// pipelines' blend behavior can't drift apart.
+fn color_blend_attachment_state(variant: PipelineVariant) -> vk::PipelineColorBlendAttachmentState {
+    let state = vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA);
+    if variant == PipelineVariant::Blend {
+        state
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+            .alpha_blend_op(vk::BlendOp::ADD)
+    } else {
+        state
+    }
 }
 
 fn create_pipeline(
     device: &ash::Device,
     layout: vk::PipelineLayout,
-    vertex_shader: vk::ShaderModule,
-    fragment_shader: vk::ShaderModule,
+    vertex_spirv: &[u8],
+    fragment_spirv: &[u8],
     color_format: vk::Format,
     sample_count: vk::SampleCountFlags,
     rasterization_samples_dynamic: bool,
+    variant: PipelineVariant,
 ) -> Result<vk::Pipeline, DeviceError> {
     let entry_point_name_vs = std::ffi::CString::new(SPIRV_ENTRY_POINT_NAME).unwrap();
     let entry_point_name_fs = std::ffi::CString::new(SPIRV_ENTRY_POINT_NAME).unwrap();
 
+    // `VK_KHR_maintenance5` inline-SPIR-V path: a `VkShaderModuleCreateInfo`
+    // chained into each stage's `pNext` in place of a standalone
+    // `vk::ShaderModule` (`.module(vk::ShaderModule::null())`), so there's no
+    // module lifetime to manage — the SPIR-V words just need to outlive this
+    // call. See `vk_device.rs`'s `maintenance5` feature/extension enablement.
+    let vertex_words = spirv_to_words(vertex_spirv);
+    let fragment_words = spirv_to_words(fragment_spirv);
+    let mut vertex_module_info = vk::ShaderModuleCreateInfo::default().code(&vertex_words);
+    let mut fragment_module_info = vk::ShaderModuleCreateInfo::default().code(&fragment_words);
+
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
-            .module(vertex_shader)
-            .name(&entry_point_name_vs),
+            .module(vk::ShaderModule::null())
+            .name(&entry_point_name_vs)
+            .push_next(&mut vertex_module_info),
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(fragment_shader)
-            .name(&entry_point_name_fs),
+            .module(vk::ShaderModule::null())
+            .name(&entry_point_name_fs)
+            .push_next(&mut fragment_module_info),
     ];
 
     let vertex_binding_size = std::mem::size_of::<Vertex>() as u32;
@@ -1487,6 +2019,12 @@ fn create_pipeline(
             format: vk::Format::R32G32B32_SFLOAT,
             offset: std::mem::size_of::<[f32; 3]>() as u32,
         },
+        vk::VertexInputAttributeDescription {
+            location: 2,
+            binding: 0,
+            format: vk::Format::R32G32_SFLOAT,
+            offset: 2 * std::mem::size_of::<[f32; 3]>() as u32,
+        },
     ];
 
     let vertex_input_state = vk::PipelineVertexInputStateCreateInfo::default()
@@ -1508,11 +2046,16 @@ fn create_pipeline(
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
 
-    // The static value here is the pipeline's baked-in default; when
-    // `rasterization_samples_dynamic` is true it's overridden every frame via
-    // `cmd_set_rasterization_samples` (VK_EXT_extended_dynamic_state3).
-    let multisample_state =
-        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(sample_count);
+    // The `rasterization_samples` value here is the pipeline's baked-in
+    // default; when `rasterization_samples_dynamic` is true it's overridden
+    // every frame via `cmd_set_rasterization_samples`
+    // (VK_EXT_extended_dynamic_state3). `alpha_to_coverage_enable` is *not*
+    // dynamic in this project (see `PipelineVariant`'s doc comment) — it's
+    // what gives `Mask` materials (leaves, foliage) MSAA-clean cutout edges;
+    // the fragment shader's `discard` still does the actual cutout at 1x.
+    let multisample_state = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(sample_count)
+        .alpha_to_coverage_enable(variant == PipelineVariant::Mask);
 
     // Static values below are baked-in defaults; every one of these states is
     // re-set per-frame in `Renderer::render` via VK_EXT_extended_dynamic_state /
@@ -1522,8 +2065,7 @@ fn create_pipeline(
         .depth_write_enable(true)
         .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
 
-    let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
-        .color_write_mask(vk::ColorComponentFlags::RGBA);
+    let color_blend_attachment = color_blend_attachment_state(variant);
     let color_blend_state = vk::PipelineColorBlendStateCreateInfo::default()
         .attachments(std::slice::from_ref(&color_blend_attachment));
 
@@ -1545,7 +2087,8 @@ fn create_pipeline(
     if rasterization_samples_dynamic {
         dynamic_states.push(vk::DynamicState::RASTERIZATION_SAMPLES_EXT);
     }
-    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
     let color_formats = [color_format];
     let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
@@ -1553,6 +2096,10 @@ fn create_pipeline(
         .depth_attachment_format(DEPTH_FORMAT);
 
     let create_info = vk::GraphicsPipelineCreateInfo::default()
+        // Required by `VK_EXT_descriptor_buffer` for any pipeline bound
+        // against a descriptor-buffer set (this layout's set 0, the bindless
+        // layer) rather than a classic `vkAllocateDescriptorSets` set.
+        .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
         .stages(&stages)
         .vertex_input_state(&vertex_input_state)
         .input_assembly_state(&input_assembly_state)
@@ -1566,11 +2113,42 @@ fn create_pipeline(
         .push_next(&mut rendering_info);
 
     let pipelines = unsafe {
-        device.create_graphics_pipelines(vk::PipelineCache::null(), std::slice::from_ref(&create_info), None)
+        device.create_graphics_pipelines(
+            vk::PipelineCache::null(),
+            std::slice::from_ref(&create_info),
+            None,
+        )
     }
     .map_err(|(_, e)| DeviceError::PipelineCreation(e))?;
 
     Ok(pipelines[0])
+}
+
+/// Builds all three `PipelineVariant`s of the classic pipeline (see its doc
+/// comment), indexed by `PipelineVariant::index`.
+fn create_pipeline_variants(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    vertex_spirv: &[u8],
+    fragment_spirv: &[u8],
+    color_format: vk::Format,
+    sample_count: vk::SampleCountFlags,
+    rasterization_samples_dynamic: bool,
+) -> Result<[vk::Pipeline; 3], DeviceError> {
+    let mut pipelines = [vk::Pipeline::null(); 3];
+    for variant in PIPELINE_VARIANTS {
+        pipelines[variant.index()] = create_pipeline(
+            device,
+            layout,
+            vertex_spirv,
+            fragment_spirv,
+            color_format,
+            sample_count,
+            rasterization_samples_dynamic,
+            variant,
+        )?;
+    }
+    Ok(pipelines)
 }
 
 fn create_meshlet_pipeline_layout(device: &ash::Device) -> Result<vk::PipelineLayout, DeviceError> {
@@ -1582,14 +2160,15 @@ fn create_meshlet_pipeline_layout(device: &ash::Device) -> Result<vk::PipelineLa
     let create_info = vk::PipelineLayoutCreateInfo::default()
         .push_constant_ranges(std::slice::from_ref(&push_constant_range));
 
-    unsafe { device.create_pipeline_layout(&create_info, None) }.map_err(DeviceError::PipelineCreation)
+    unsafe { device.create_pipeline_layout(&create_info, None) }
+        .map_err(DeviceError::PipelineCreation)
 }
 
 /// Builds the meshlet pipeline: mesh + fragment stages, no vertex input state
 /// (mesh shaders read geometry through buffer-device-address pointers, not
 /// fixed-function vertex input — see `meshlet.slang`). Like `create_pipeline`,
-/// builds standalone `vk::ShaderModule`s for each stage and destroys them
-/// once the pipeline owns their SPIR-V.
+/// uses the `VK_KHR_maintenance5` inline-SPIR-V path instead of standalone
+/// `vk::ShaderModule`s.
 fn create_meshlet_pipeline(
     device: &ash::Device,
     layout: vk::PipelineLayout,
@@ -1598,20 +2177,25 @@ fn create_meshlet_pipeline(
     color_format: vk::Format,
     sample_count: vk::SampleCountFlags,
     rasterization_samples_dynamic: bool,
+    variant: PipelineVariant,
 ) -> Result<vk::Pipeline, DeviceError> {
     let entry_point_name = std::ffi::CString::new(SPIRV_ENTRY_POINT_NAME).unwrap();
-    let mesh_shader_module = create_shader_module(device, mesh_spirv)?;
-    let fragment_shader_module = create_shader_module(device, fragment_spirv)?;
+    let mesh_words = spirv_to_words(mesh_spirv);
+    let fragment_words = spirv_to_words(fragment_spirv);
+    let mut mesh_module_info = vk::ShaderModuleCreateInfo::default().code(&mesh_words);
+    let mut fragment_module_info = vk::ShaderModuleCreateInfo::default().code(&fragment_words);
 
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::MESH_EXT)
-            .module(mesh_shader_module)
-            .name(&entry_point_name),
+            .module(vk::ShaderModule::null())
+            .name(&entry_point_name)
+            .push_next(&mut mesh_module_info),
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(fragment_shader_module)
-            .name(&entry_point_name),
+            .module(vk::ShaderModule::null())
+            .name(&entry_point_name)
+            .push_next(&mut fragment_module_info),
     ];
 
     // No vertex_input_state / input_assembly_state: both are ignored by the
@@ -1627,16 +2211,16 @@ fn create_meshlet_pipeline(
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
 
-    let multisample_state =
-        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(sample_count);
+    let multisample_state = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(sample_count)
+        .alpha_to_coverage_enable(variant == PipelineVariant::Mask);
 
     let depth_stencil_state = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(true)
         .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
 
-    let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
-        .color_write_mask(vk::ColorComponentFlags::RGBA);
+    let color_blend_attachment = color_blend_attachment_state(variant);
     let color_blend_state = vk::PipelineColorBlendStateCreateInfo::default()
         .attachments(std::slice::from_ref(&color_blend_attachment));
 
@@ -1661,7 +2245,8 @@ fn create_meshlet_pipeline(
     if rasterization_samples_dynamic {
         dynamic_states.push(vk::DynamicState::RASTERIZATION_SAMPLES_EXT);
     }
-    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
     let color_formats = [color_format];
     let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
@@ -1680,31 +2265,59 @@ fn create_meshlet_pipeline(
         .push_next(&mut rendering_info);
 
     let pipelines = unsafe {
-        device.create_graphics_pipelines(vk::PipelineCache::null(), std::slice::from_ref(&create_info), None)
+        device.create_graphics_pipelines(
+            vk::PipelineCache::null(),
+            std::slice::from_ref(&create_info),
+            None,
+        )
     }
     .map_err(|(_, e)| DeviceError::PipelineCreation(e));
-
-    // A `vk::ShaderModule` is only needed while building the pipeline (its
-    // SPIR-V is copied into the pipeline at creation time); destroying it
-    // right after, success or failure, needs no `Renderer` field to track it.
-    unsafe {
-        device.destroy_shader_module(mesh_shader_module, None);
-        device.destroy_shader_module(fragment_shader_module, None);
-    }
 
     Ok(pipelines?[0])
 }
 
-/// Both targets below are `TRANSIENT_ATTACHMENT` with lazily-allocated memory
-/// preferred: they're written and read entirely on-tile within a single
-/// render pass instance (depth via `DONT_CARE`, color via MSAA resolve) and
-/// never need to be backed by real memory on tile-based GPUs. `preferred_flags`
-/// is a hint only — VMA falls back to plain device-local memory on IMRs/
-/// desktop GPUs that expose no `LAZILY_ALLOCATED` memory type.
-fn transient_alloc_info() -> vk_mem::AllocationCreateInfo {
+/// Builds all three `PipelineVariant`s of the meshlet pipeline, mirroring
+/// `create_pipeline_variants`.
+fn create_meshlet_pipeline_variants(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    mesh_spirv: &[u8],
+    fragment_spirv: &[u8],
+    color_format: vk::Format,
+    sample_count: vk::SampleCountFlags,
+    rasterization_samples_dynamic: bool,
+) -> Result<[vk::Pipeline; 3], DeviceError> {
+    let mut pipelines = [vk::Pipeline::null(); 3];
+    for variant in PIPELINE_VARIANTS {
+        pipelines[variant.index()] = create_meshlet_pipeline(
+            device,
+            layout,
+            mesh_spirv,
+            fragment_spirv,
+            color_format,
+            sample_count,
+            rasterization_samples_dynamic,
+            variant,
+        )?;
+    }
+    Ok(pipelines)
+}
+
+/// Neither target below is actually transient anymore: `Renderer::render`
+/// `STORE`s both at the end of the classic pass and `LOAD`s them again at
+/// the start of the following meshlet pass (a second, separate
+/// `cmd_begin_rendering`/`cmd_end_rendering` instance — see the comment on
+/// `color_attachment` there), so their contents must survive *across* a
+/// render-pass-instance boundary. `TRANSIENT_ATTACHMENT`/`LAZILY_ALLOCATED`
+/// only guarantee correct contents *within* one render pass instance —
+/// using them here is exactly the misuse case the Vulkan spec calls out, and
+/// on this project's Intel Arc test hardware it silently corrupted the
+/// entire frame (recognizable geometry plus dithering/noise) rather than
+/// erroring, since lazily-allocated memory has no obligation to still hold
+/// the classic pass's `STORE`d data by the time the meshlet pass `LOAD`s it.
+fn cross_pass_alloc_info() -> vk_mem::AllocationCreateInfo {
     vk_mem::AllocationCreateInfo {
         usage: vk_mem::MemoryUsage::AutoPreferDevice,
-        preferred_flags: vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
         ..Default::default()
     }
 }
@@ -1727,11 +2340,11 @@ fn create_depth_target(
         .array_layers(1)
         .samples(sample_count)
         .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
+        .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
 
-    let alloc_info = transient_alloc_info();
+    let alloc_info = cross_pass_alloc_info();
 
     let (image, allocation) = unsafe { allocator.create_image(&image_info, &alloc_info) }
         .map_err(DeviceError::ResourceAllocation)?;
@@ -1772,11 +2385,11 @@ fn create_color_target(
         .array_layers(1)
         .samples(sample_count)
         .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
+        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
 
-    let alloc_info = transient_alloc_info();
+    let alloc_info = cross_pass_alloc_info();
 
     let (image, allocation) = unsafe { allocator.create_image(&image_info, &alloc_info) }
         .map_err(DeviceError::ResourceAllocation)?;
@@ -1836,81 +2449,37 @@ fn create_hdr_resolve_target(
     Ok((image, allocation, view))
 }
 
-/// Creates the tonemap pass's sampler and one combined-image-sampler
-/// descriptor set per frame in flight (binding 0, fragment stage only). Each
-/// set is left pointing at nothing until `update_tonemap_descriptor` targets
-/// it at that frame's HDR resolve view, since those views don't exist until
-/// after this returns.
-fn create_tonemap_descriptor_resources(
-    device: &ash::Device,
-) -> Result<(vk::DescriptorSetLayout, vk::DescriptorPool, Vec<vk::DescriptorSet>, vk::Sampler), DeviceError> {
-    let sampler_info = vk::SamplerCreateInfo::default()
+/// The tonemap pass's sampler: `NEAREST` (a 1:1 fullscreen resolve read, not
+/// a minified/magnified texture sample) and `CLAMP_TO_EDGE` (no wraparound at
+/// the screen border). Registered once, into the bindless `Sampler` binding,
+/// via `VulkanDevice::create_sampler` rather than a per-pass descriptor set.
+fn tonemap_sampler_info() -> vk::SamplerCreateInfo<'static> {
+    vk::SamplerCreateInfo::default()
         .mag_filter(vk::Filter::NEAREST)
         .min_filter(vk::Filter::NEAREST)
         .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
         .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
-    let sampler =
-        unsafe { device.create_sampler(&sampler_info, None) }.map_err(DeviceError::PipelineCreation)?;
-
-    let binding = vk::DescriptorSetLayoutBinding::default()
-        .binding(0)
-        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-        .descriptor_count(1)
-        .stage_flags(vk::ShaderStageFlags::FRAGMENT);
-    let layout_info =
-        vk::DescriptorSetLayoutCreateInfo::default().bindings(std::slice::from_ref(&binding));
-    let descriptor_set_layout = unsafe { device.create_descriptor_set_layout(&layout_info, None) }
-        .map_err(DeviceError::PipelineCreation)?;
-
-    let pool_size = vk::DescriptorPoolSize {
-        ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-        descriptor_count: MAX_FRAMES_IN_FLIGHT as u32,
-    };
-    let pool_info = vk::DescriptorPoolCreateInfo::default()
-        .max_sets(MAX_FRAMES_IN_FLIGHT as u32)
-        .pool_sizes(std::slice::from_ref(&pool_size));
-    let descriptor_pool = unsafe { device.create_descriptor_pool(&pool_info, None) }
-        .map_err(DeviceError::PipelineCreation)?;
-
-    let set_layouts = [descriptor_set_layout; MAX_FRAMES_IN_FLIGHT];
-    let alloc_info = vk::DescriptorSetAllocateInfo::default()
-        .descriptor_pool(descriptor_pool)
-        .set_layouts(&set_layouts);
-    let descriptor_sets = unsafe { device.allocate_descriptor_sets(&alloc_info) }
-        .map_err(DeviceError::PipelineCreation)?;
-
-    Ok((descriptor_set_layout, descriptor_pool, descriptor_sets, sampler))
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
 }
 
-/// Points `descriptor_set`'s binding 0 at `hdr_resolve_view`; called once at
-/// startup and again every time `Renderer::resize` recreates that view.
-fn update_tonemap_descriptor(
-    device: &ash::Device,
-    descriptor_set: vk::DescriptorSet,
-    sampler: vk::Sampler,
-    hdr_resolve_view: vk::ImageView,
-) {
-    let image_info = vk::DescriptorImageInfo::default()
-        .sampler(sampler)
-        .image_view(hdr_resolve_view)
-        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-    let write = vk::WriteDescriptorSet::default()
-        .dst_set(descriptor_set)
-        .dst_binding(0)
-        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-        .image_info(std::slice::from_ref(&image_info));
-    unsafe { device.update_descriptor_sets(std::slice::from_ref(&write), &[]) };
-}
-
+/// `bindless_layout` becomes set 0, same convention as `create_pipeline_layout`
+/// — `fragmentMain` reads the HDR resolve view/sampler through
+/// `gTextures[]`/`gSamplers[]`, indexed by `TonemapPushConstants`, instead of
+/// a dedicated per-pass descriptor set.
 fn create_tonemap_pipeline_layout(
     device: &ash::Device,
-    descriptor_set_layout: vk::DescriptorSetLayout,
+    bindless_layout: vk::DescriptorSetLayout,
 ) -> Result<vk::PipelineLayout, DeviceError> {
+    let push_constant_range = vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+        .offset(0)
+        .size(TONEMAP_PUSH_CONSTANT_SIZE);
     let create_info = vk::PipelineLayoutCreateInfo::default()
-        .set_layouts(std::slice::from_ref(&descriptor_set_layout));
-    unsafe { device.create_pipeline_layout(&create_info, None) }.map_err(DeviceError::PipelineCreation)
+        .set_layouts(std::slice::from_ref(&bindless_layout))
+        .push_constant_ranges(std::slice::from_ref(&push_constant_range));
+    unsafe { device.create_pipeline_layout(&create_info, None) }
+        .map_err(DeviceError::PipelineCreation)
 }
 
 /// Builds the tonemap pass's pipeline: a fullscreen triangle (no vertex
@@ -1919,22 +2488,29 @@ fn create_tonemap_pipeline_layout(
 fn create_tonemap_pipeline(
     device: &ash::Device,
     layout: vk::PipelineLayout,
-    vertex_shader: vk::ShaderModule,
-    fragment_shader: vk::ShaderModule,
+    vertex_spirv: &[u8],
+    fragment_spirv: &[u8],
     color_format: vk::Format,
 ) -> Result<vk::Pipeline, DeviceError> {
     let entry_point_name_vs = std::ffi::CString::new(SPIRV_ENTRY_POINT_NAME).unwrap();
     let entry_point_name_fs = std::ffi::CString::new(SPIRV_ENTRY_POINT_NAME).unwrap();
 
+    let vertex_words = spirv_to_words(vertex_spirv);
+    let fragment_words = spirv_to_words(fragment_spirv);
+    let mut vertex_module_info = vk::ShaderModuleCreateInfo::default().code(&vertex_words);
+    let mut fragment_module_info = vk::ShaderModuleCreateInfo::default().code(&fragment_words);
+
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
-            .module(vertex_shader)
-            .name(&entry_point_name_vs),
+            .module(vk::ShaderModule::null())
+            .name(&entry_point_name_vs)
+            .push_next(&mut vertex_module_info),
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(fragment_shader)
-            .name(&entry_point_name_fs),
+            .module(vk::ShaderModule::null())
+            .name(&entry_point_name_fs)
+            .push_next(&mut fragment_module_info),
     ];
 
     let vertex_input_state = vk::PipelineVertexInputStateCreateInfo::default();
@@ -1958,13 +2534,15 @@ fn create_tonemap_pipeline(
     let color_blend_state = vk::PipelineColorBlendStateCreateInfo::default()
         .attachments(std::slice::from_ref(&color_blend_attachment));
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
     let color_formats = [color_format];
     let mut rendering_info =
         vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
 
     let create_info = vk::GraphicsPipelineCreateInfo::default()
+        .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
         .stages(&stages)
         .vertex_input_state(&vertex_input_state)
         .input_assembly_state(&input_assembly_state)
@@ -1978,10 +2556,13 @@ fn create_tonemap_pipeline(
         .push_next(&mut rendering_info);
 
     let pipelines = unsafe {
-        device.create_graphics_pipelines(vk::PipelineCache::null(), std::slice::from_ref(&create_info), None)
+        device.create_graphics_pipelines(
+            vk::PipelineCache::null(),
+            std::slice::from_ref(&create_info),
+            None,
+        )
     }
     .map_err(|(_, e)| DeviceError::PipelineCreation(e))?;
 
     Ok(pipelines[0])
 }
-

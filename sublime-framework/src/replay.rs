@@ -16,6 +16,7 @@ pub fn parse_replay_script(contents: &str) -> Result<Vec<Signal>, ReplayError> {
         })
         .map(|(idx, trimmed)| match trimmed {
             "QUIT" => Ok(Signal::Quit),
+            "CYCLE_MSAA" => Ok(Signal::CycleMsaaSamples),
             _ => Err(ReplayError {
                 line_number: idx + 1,
                 line: trimmed.to_string(),

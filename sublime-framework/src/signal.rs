@@ -2,6 +2,7 @@
 pub enum Signal {
     Quit,
     CaptureScreenshot,
+    CycleMsaaSamples,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -13,6 +14,7 @@ pub struct Modifiers {
 
 pub enum Key {
     F2,
+    F3,
     F4,
 }
 
@@ -33,6 +35,7 @@ impl SignalMapper {
     pub fn key_pressed(&self, key: Key) -> Option<Signal> {
         match key {
             Key::F2 => Some(Signal::CaptureScreenshot),
+            Key::F3 => Some(Signal::CycleMsaaSamples),
             Key::F4 if self.modifiers.alt => Some(Signal::Quit),
             Key::F4 => None,
         }
@@ -90,5 +93,12 @@ mod tests {
         let mapper = SignalMapper::new();
 
         assert_eq!(mapper.key_pressed(Key::F2), Some(Signal::CaptureScreenshot));
+    }
+
+    #[test]
+    fn given_no_modifiers_when_f3_pressed_then_cycle_msaa_samples() {
+        let mapper = SignalMapper::new();
+
+        assert_eq!(mapper.key_pressed(Key::F3), Some(Signal::CycleMsaaSamples));
     }
 }

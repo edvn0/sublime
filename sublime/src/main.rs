@@ -1,10 +1,11 @@
+use glam::{Mat4, Vec3};
 use std::path::PathBuf;
 use std::sync::Arc;
-use glam::{Mat4, Vec3};
 use sublime_framework::{
-    AcquireOutcome, Camera, CapturedFrame, DEFAULT_MATERIAL_INDEX, GPUDevice, Key, Material,
-    MaterialOverride, Modifiers, NullSwapchain, PresentOutcome, Renderer, Scene, Signal,
-    SignalMapper, Swapchain, Transform, VulkanDevice, capsule, cube,
+    AcquireOutcome, AlphaMode, Camera, CapturedFrame, DEFAULT_MATERIAL_INDEX, GPUDevice, Key,
+    Material, MaterialOverride, Modifiers, NullSwapchain, PresentOutcome, Renderer, Scene, Signal,
+    SignalMapper, Swapchain, Transform, VulkanDevice, bumpy_normal, capsule, checkerboard, cube,
+    leaf,
 };
 use winit::{
     application::ApplicationHandler,
@@ -45,7 +46,8 @@ const CAMERA_LOOK_SENSITIVITY: f32 = 0.0025;
 /// capsule reads at the correct scale against the houses and city footprint.
 const PLAYER_CAPSULE_RADIUS: f32 = 0.4;
 const PLAYER_CAPSULE_CYLINDER_HEIGHT: f32 = 1.0;
-const PLAYER_CAPSULE_HALF_HEIGHT: f32 = PLAYER_CAPSULE_CYLINDER_HEIGHT / 2.0 + PLAYER_CAPSULE_RADIUS;
+const PLAYER_CAPSULE_HALF_HEIGHT: f32 =
+    PLAYER_CAPSULE_CYLINDER_HEIGHT / 2.0 + PLAYER_CAPSULE_RADIUS;
 /// Camera look-at height above the capsule's feet, roughly eye level.
 const PLAYER_EYE_HEIGHT: f32 = 1.6;
 const PLAYER_ALBEDO: [f32; 3] = [0.15, 0.35, 0.55];
@@ -80,6 +82,30 @@ const GROUND_ALBEDO: [f32; 3] = [0.25, 0.42, 0.2];
 /// classic cubes around it.
 const MESHLET_DEMO_ALBEDO: [f32; 3] = [0.85, 0.1, 0.75];
 const MESHLET_DEMO_POSITION: Vec3 = Vec3::new(5.0, 1.0, 0.0);
+
+/// Demo entity proving out the bindless texture path end-to-end
+/// (`BindlessDescriptors`, `VulkanDevice::register_texture`,
+/// `geometry.slang`'s `gTextures[]`/`gSamplers[]`): one cube with a real
+/// checkerboard base-color texture and bumpy normal map registered via
+/// `Material`, instead of the flat per-material `base_color` tint every
+/// other cube uses.
+const TEXTURED_DEMO_POSITION: Vec3 = Vec3::new(-5.0, 1.0, 0.0);
+const TEXTURED_DEMO_TEXTURE_SIZE: u32 = 64;
+const TEXTURED_DEMO_TEXTURE_CELLS: u32 = 8;
+const TEXTURED_DEMO_ALBEDO_A: [u8; 3] = [235, 235, 235];
+const TEXTURED_DEMO_ALBEDO_B: [u8; 3] = [40, 60, 200];
+
+/// Demo entity proving out `AlphaMode::Mask` (alpha-tested cutout, e.g.
+/// foliage): a cube textured with `leaf()`'s alpha-cutout sprite.
+const LEAF_DEMO_POSITION: Vec3 = Vec3::new(-10.0, 1.0, 0.0);
+const LEAF_DEMO_TEXTURE_SIZE: u32 = 64;
+const LEAF_DEMO_ALPHA_CUTOFF: f32 = 0.5;
+const LEAF_DEMO_BASE_COLOR: [f32; 4] = [0.2, 0.55, 0.15, 1.0];
+
+/// Demo entity proving out `AlphaMode::Blend` (true translucency): a cube
+/// with `base_color.a < 1.0`.
+const BLEND_DEMO_POSITION: Vec3 = Vec3::new(10.0, 1.0, 0.0);
+const BLEND_DEMO_BASE_COLOR: [f32; 4] = [0.25, 0.55, 0.95, 0.4];
 
 /// Fixed seed so the generated city layout is reproducible between runs.
 const CITY_RNG_SEED: u64 = 0x5EED_CA75_C170_0001;
@@ -263,7 +289,9 @@ impl App {
         }
 
         match self.camera_mode {
-            CameraMode::Fly => self.update_fly_camera(delta_seconds, mouse_dx as f32, mouse_dy as f32),
+            CameraMode::Fly => {
+                self.update_fly_camera(delta_seconds, mouse_dx as f32, mouse_dy as f32)
+            }
             CameraMode::ThirdPerson => {
                 self.update_third_person(delta_seconds, mouse_dx as f32, mouse_dy as f32)
             }
@@ -366,6 +394,9 @@ impl App {
         };
         match (self.device.as_mut(), self.renderer.as_mut()) {
             (Some(device), Some(renderer)) => {
+                if let Err(e) = renderer.poll_shader_reload(device) {
+                    log::error!("shader hot-reload failed: {e}");
+                }
                 renderer
                     .render(
                         device,
@@ -408,6 +439,31 @@ impl App {
         match signal {
             Signal::Quit => event_loop.exit(),
             Signal::CaptureScreenshot => self.request_screenshot(),
+            Signal::CycleMsaaSamples => self.cycle_msaa_samples(),
+        }
+    }
+
+    /// Cycles the renderer's MSAA sample count through whatever the device
+    /// actually supports (see `VulkanDevice::available_msaa_sample_counts`),
+    /// wrapping back to the lowest after the highest.
+    fn cycle_msaa_samples(&mut self) {
+        let (Some(device), Some(renderer)) = (self.device.as_mut(), self.renderer.as_mut())
+        else {
+            return;
+        };
+
+        let available = device.available_msaa_sample_counts();
+        if available.is_empty() {
+            return;
+        }
+        let current_index = available
+            .iter()
+            .position(|&count| count == renderer.sample_count())
+            .unwrap_or(0);
+        let next = available[(current_index + 1) % available.len()];
+
+        if let Err(e) = renderer.on_sample_count_change(device, next) {
+            eprintln!("failed to change MSAA sample count to {next:?}: {e}");
         }
     }
 
@@ -514,8 +570,29 @@ impl ApplicationHandler for App {
             let swapchain = device
                 .create_swapchain(self.extent)
                 .expect("failed to create swapchain");
+
+            // Registered before `Renderer::new` specifically so it claims
+            // bindless slot 0 — the slot `geometry.slang`'s `kSamplerIndex`
+            // hardcodes, since every textured material here shares one
+            // sampler. `Renderer::new` registers its own (tonemap) sampler
+            // too; whichever runs first gets slot 0, and `Renderer` always
+            // reads its own sampler's index back through its handle rather
+            // than assuming a fixed slot, so this ordering is the only thing
+            // that keeps `kSamplerIndex` true.
+            let _textured_demo_sampler = device
+                .create_sampler(
+                    &ash::vk::SamplerCreateInfo::default()
+                        .mag_filter(ash::vk::Filter::LINEAR)
+                        .min_filter(ash::vk::Filter::LINEAR)
+                        .mipmap_mode(ash::vk::SamplerMipmapMode::LINEAR)
+                        .address_mode_u(ash::vk::SamplerAddressMode::REPEAT)
+                        .address_mode_v(ash::vk::SamplerAddressMode::REPEAT)
+                        .address_mode_w(ash::vk::SamplerAddressMode::REPEAT),
+                )
+                .expect("failed to create textured-demo sampler");
+
             self.renderer = Some(
-                Renderer::new(&device, swapchain.format(), self.extent)
+                Renderer::new(&mut device, swapchain.format(), self.extent)
                     .expect("failed to initialize Renderer"),
             );
             self.swapchain = Some(Box::new(swapchain));
@@ -546,7 +623,7 @@ impl ApplicationHandler for App {
             let player_material = device.register_material(
                 "player",
                 Material {
-                    albedo: PLAYER_ALBEDO,
+                    base_color: [PLAYER_ALBEDO[0], PLAYER_ALBEDO[1], PLAYER_ALBEDO[2], 1.0],
                     ..Material::default()
                 },
             );
@@ -554,7 +631,7 @@ impl ApplicationHandler for App {
             let ground_material = device.register_material(
                 "ground",
                 Material {
-                    albedo: GROUND_ALBEDO,
+                    base_color: [GROUND_ALBEDO[0], GROUND_ALBEDO[1], GROUND_ALBEDO[2], 1.0],
                     ..Material::default()
                 },
             );
@@ -563,10 +640,11 @@ impl ApplicationHandler for App {
                     let hue = HOUSE_HUE_MIN
                         + (HOUSE_HUE_MAX - HOUSE_HUE_MIN) * i as f32
                             / (HOUSE_MATERIAL_COUNT - 1) as f32;
+                    let color = hsv_to_rgb(hue, HOUSE_SATURATION, HOUSE_VALUE);
                     device.register_material(
                         &format!("house-color-{i}"),
                         Material {
-                            albedo: hsv_to_rgb(hue, HOUSE_SATURATION, HOUSE_VALUE),
+                            base_color: [color[0], color[1], color[2], 1.0],
                             ..Material::default()
                         },
                     )
@@ -575,34 +653,141 @@ impl ApplicationHandler for App {
             let meshlet_demo_material = device.register_material(
                 "meshlet-demo",
                 Material {
-                    albedo: MESHLET_DEMO_ALBEDO,
+                    base_color: [
+                        MESHLET_DEMO_ALBEDO[0],
+                        MESHLET_DEMO_ALBEDO[1],
+                        MESHLET_DEMO_ALBEDO[2],
+                        1.0,
+                    ],
                     ..Material::default()
                 },
             );
+
+            let (albedo_width, albedo_height, albedo_pixels) = checkerboard(
+                TEXTURED_DEMO_TEXTURE_SIZE,
+                TEXTURED_DEMO_TEXTURE_CELLS,
+                TEXTURED_DEMO_ALBEDO_A,
+                TEXTURED_DEMO_ALBEDO_B,
+            );
+            let textured_demo_albedo = device
+                .register_texture(
+                    "textured-demo-albedo",
+                    albedo_width,
+                    albedo_height,
+                    &albedo_pixels,
+                )
+                .expect("failed to register textured-demo albedo texture");
+
+            let (normal_width, normal_height, normal_pixels) =
+                bumpy_normal(TEXTURED_DEMO_TEXTURE_SIZE, TEXTURED_DEMO_TEXTURE_CELLS);
+            let textured_demo_normal = device
+                .register_texture(
+                    "textured-demo-normal",
+                    normal_width,
+                    normal_height,
+                    &normal_pixels,
+                )
+                .expect("failed to register textured-demo normal map");
+
+            let textured_demo_material = device.register_material(
+                "textured-demo",
+                Material {
+                    base_color: [1.0, 1.0, 1.0, 1.0],
+                    base_color_index: textured_demo_albedo.index(),
+                    normal_index: textured_demo_normal.index(),
+                    ..Material::default()
+                },
+            );
+
+            // Demo entity proving out `AlphaMode::Mask`: an opaque-white leaf
+            // silhouette sprite (`leaf()`, alpha 0 outside the leaf shape),
+            // tinted green via `base_color`, discarded below `alpha_cutoff`
+            // in the fragment shader and drawn with alpha-to-coverage for a
+            // clean MSAA edge (see `PipelineVariant::Mask`).
+            let (leaf_width, leaf_height, leaf_pixels) = leaf(LEAF_DEMO_TEXTURE_SIZE);
+            let leaf_demo_albedo = device
+                .register_texture("leaf-demo-albedo", leaf_width, leaf_height, &leaf_pixels)
+                .expect("failed to register leaf-demo albedo texture");
+            let leaf_demo_material = device.register_material(
+                "leaf-demo",
+                Material {
+                    base_color: LEAF_DEMO_BASE_COLOR,
+                    base_color_index: leaf_demo_albedo.index(),
+                    alpha_mode: AlphaMode::Mask as u32,
+                    alpha_cutoff: LEAF_DEMO_ALPHA_CUTOFF,
+                    ..Material::default()
+                },
+            );
+
+            // Demo entity proving out `AlphaMode::Blend`: a translucent cube
+            // (`base_color.a < 1`), drawn depth-tested but not depth-writing,
+            // after every opaque/mask draw (see `PipelineVariant::Blend`).
+            let blend_demo_material = device.register_material(
+                "blend-demo",
+                Material {
+                    base_color: BLEND_DEMO_BASE_COLOR,
+                    alpha_mode: AlphaMode::Blend as u32,
+                    ..Material::default()
+                },
+            );
+
             self.device = Some(device);
 
-            let ground_transform = Mat4::from_translation(Vec3::new(
-                0.0,
-                -GROUND_THICKNESS_METERS / 2.0,
-                0.0,
-            )) * Mat4::from_scale(Vec3::new(
-                CITY_SIZE_METERS,
-                GROUND_THICKNESS_METERS,
-                CITY_SIZE_METERS,
-            ));
+            let ground_transform =
+                Mat4::from_translation(Vec3::new(0.0, -GROUND_THICKNESS_METERS / 2.0, 0.0))
+                    * Mat4::from_scale(Vec3::new(
+                        CITY_SIZE_METERS,
+                        GROUND_THICKNESS_METERS,
+                        CITY_SIZE_METERS,
+                    ));
             let ground_entity = self.scene.add_mesh(ground_transform, cube_mesh);
             self.scene
                 .world
                 .insert_one(ground_entity, MaterialOverride(ground_material))
                 .expect("entity was just spawned");
 
-            let meshlet_demo_transform = Mat4::from_translation(MESHLET_DEMO_POSITION);
-            let meshlet_demo_entity = self
-                .scene
-                .add_meshlet_mesh(meshlet_demo_transform, meshlet_cube_mesh);
+            // Not spawned: per CLAUDE.md's "Known issue" section, an actual
+            // mesh-shader draw (`cmd_draw_mesh_tasks`) corrupts the entire
+            // frame to a solid color on this project's Intel Arc test GPU —
+            // confirmed here again by bisecting the exact commit that
+            // introduced this entity (`git log`) and finding the corruption
+            // starts and ends with whether it's spawned. `meshlet_cube_mesh`/
+            // `meshlet_demo_material` stay registered (harmless — nothing
+            // draws them) so the mesh-shader pipeline/plumbing is still
+            // exercised at startup and ready to re-enable once the
+            // corruption is root-caused (RenderDoc/gfxreconstruct capture,
+            // or testing on non-Intel-Arc hardware — see CLAUDE.md).
+            let meshlet_entity = self.scene.add_meshlet_mesh(
+                Mat4::from_translation(MESHLET_DEMO_POSITION),
+                meshlet_cube_mesh,
+            );
             self.scene
                 .world
-                .insert_one(meshlet_demo_entity, MaterialOverride(meshlet_demo_material))
+                .insert_one(meshlet_entity, MaterialOverride(textured_demo_material))
+                .expect("entity was just spawned");
+
+            let textured_demo_transform = Mat4::from_translation(TEXTURED_DEMO_POSITION);
+            let textured_demo_entity = self.scene.add_mesh(textured_demo_transform, cube_mesh);
+            self.scene
+                .world
+                .insert_one(
+                    textured_demo_entity,
+                    MaterialOverride(textured_demo_material),
+                )
+                .expect("entity was just spawned");
+
+            let leaf_demo_transform = Mat4::from_translation(LEAF_DEMO_POSITION);
+            let leaf_demo_entity = self.scene.add_mesh(leaf_demo_transform, cube_mesh);
+            self.scene
+                .world
+                .insert_one(leaf_demo_entity, MaterialOverride(leaf_demo_material))
+                .expect("entity was just spawned");
+
+            let blend_demo_transform = Mat4::from_translation(BLEND_DEMO_POSITION);
+            let blend_demo_entity = self.scene.add_mesh(blend_demo_transform, cube_mesh);
+            self.scene
+                .world
+                .insert_one(blend_demo_entity, MaterialOverride(blend_demo_material))
                 .expect("entity was just spawned");
 
             let mut rng = Rng::new(CITY_RNG_SEED);
@@ -707,6 +892,20 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
+                        physical_key: PhysicalKey::Code(KeyCode::F3),
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                ..
+            } => {
+                if let Some(signal) = self.signals.key_pressed(Key::F3) {
+                    self.handle_signal(signal, event_loop);
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
                         physical_key: PhysicalKey::Code(code),
                         state,
                         repeat: false,
@@ -780,7 +979,7 @@ impl ApplicationHandler for App {
                         .expect("failed to recreate swapchain");
                 }
                 if let (Some(device), Some(renderer)) =
-                    (self.device.as_ref(), self.renderer.as_mut())
+                    (self.device.as_mut(), self.renderer.as_mut())
                 {
                     renderer
                         .resize(device, self.extent)
@@ -809,7 +1008,12 @@ impl ApplicationHandler for App {
     /// `WindowEvent::CursorMoved`, which reports absolute, OS-accelerated
     /// position and clamps at screen edges — unsuitable for continuous look
     /// input) for `update_camera` to consume once per frame.
-    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _device_id: DeviceId, event: DeviceEvent) {
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
         if let DeviceEvent::MouseMotion { delta } = event {
             if self.right_mouse_held {
                 self.pending_mouse_delta.0 += delta.0;
