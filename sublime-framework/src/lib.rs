@@ -12,6 +12,7 @@ mod replay;
 mod scene;
 mod signal;
 mod swapchain;
+mod texture;
 mod vertex;
 mod vk_device;
 mod vk_swapchain;
@@ -26,7 +27,11 @@ pub use bindless::{
 pub use camera::Camera;
 pub use device::GPUDevice;
 pub use gpu_context::GpuContext;
-pub use material::{DEFAULT_MATERIAL_INDEX, Material};
+pub use material::{
+    AlphaMode, DEFAULT_AO_INDEX, DEFAULT_BASE_COLOR_INDEX, DEFAULT_EMISSIVE_INDEX,
+    DEFAULT_MATERIAL_INDEX, DEFAULT_METALLIC_ROUGHNESS_INDEX, DEFAULT_NORMAL_INDEX, Material,
+    SHADOW_FLAG_CASTS, SHADOW_FLAG_RECEIVES,
+};
 pub use mesh::{
     Aabb, CAPSULE_INDEX_COUNT, CAPSULE_VERTEX_COUNT, CUBE_INDEX_COUNT, CUBE_VERTEX_COUNT,
     MESHLET_CONE_WEIGHT, MESHLET_MAX_TRIANGLES, MESHLET_MAX_VERTICES, MeshletDescriptor,
@@ -40,6 +45,7 @@ pub use signal::{Key, Modifiers, Signal, SignalMapper};
 pub use swapchain::{
     AcquireOutcome, AcquiredFrame, MAX_FRAMES_IN_FLIGHT, PresentOutcome, Swapchain,
 };
+pub use texture::{black, bumpy_normal, checkerboard, flat_normal, leaf, white};
 pub use vertex::{InstanceData, Vertex};
 
 pub use null_swapchain::NullSwapchain;

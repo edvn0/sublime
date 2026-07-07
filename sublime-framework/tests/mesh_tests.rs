@@ -34,6 +34,7 @@ fn aabb_from_vertices_handles_a_single_vertex() {
     let vertices = [Vertex {
         position: [1.0, 2.0, 3.0],
         normal: [0.0, 1.0, 0.0],
+        uv: [0.0, 0.0],
     }];
 
     let aabb = Aabb::from_vertices(&vertices);

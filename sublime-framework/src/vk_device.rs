@@ -243,7 +243,7 @@ impl VulkanDevice {
 
         log::info!("Initialised all vulkan / vma objects!");
 
-        Ok(Self {
+        let mut device = Self {
             entry,
             instance,
             debug_messenger,
@@ -268,7 +268,39 @@ impl VulkanDevice {
             msaa_samples,
             extended_dynamic_state3,
             mesh_shader,
-        })
+        };
+        device.register_default_textures()?;
+        Ok(device)
+    }
+
+    /// Registers the four channel-default textures, in the exact order
+    /// `material::DEFAULT_BASE_COLOR_INDEX`/`DEFAULT_AO_INDEX`/`DEFAULT_NORMAL_INDEX`/
+    /// `DEFAULT_EMISSIVE_INDEX` assume: `image_views` is an empty
+    /// append-only pool at this point (`VulkanDevice::new` hasn't returned
+    /// yet), so these four `register_texture` calls are guaranteed the
+    /// bindless slots 0-3 those constants name. `DEFAULT_METALLIC_ROUGHNESS_INDEX`
+    /// aliases the base-color slot (see its doc comment), so it needs no
+    /// registration of its own.
+    fn register_default_textures(&mut self) -> Result<(), DeviceError> {
+        let (w, h, pixels) = crate::texture::white();
+        let base_color_index = self
+            .register_texture("default-base-color", w, h, &pixels)?
+            .index();
+        debug_assert_eq!(base_color_index, crate::material::DEFAULT_BASE_COLOR_INDEX);
+
+        let (w, h, pixels) = crate::texture::white();
+        let ao_index = self.register_texture("default-ao", w, h, &pixels)?.index();
+        debug_assert_eq!(ao_index, crate::material::DEFAULT_AO_INDEX);
+
+        let (w, h, pixels) = crate::texture::flat_normal();
+        let normal_index = self.register_texture("default-normal", w, h, &pixels)?.index();
+        debug_assert_eq!(normal_index, crate::material::DEFAULT_NORMAL_INDEX);
+
+        let (w, h, pixels) = crate::texture::black();
+        let emissive_index = self.register_texture("default-emissive", w, h, &pixels)?.index();
+        debug_assert_eq!(emissive_index, crate::material::DEFAULT_EMISSIVE_INDEX);
+
+        Ok(())
     }
 
     pub fn gpu_context(&self) -> &GpuContext {
@@ -277,6 +309,39 @@ impl VulkanDevice {
 
     pub fn msaa_samples(&self) -> vk::SampleCountFlags {
         self.msaa_samples
+    }
+
+    /// Multisample counts this device can actually use, ascending, capped at
+    /// `MAX_MSAA_SAMPLES`. Used to cycle through MSAA levels at runtime
+    /// without picking one the hardware can't do.
+    ///
+    /// Deliberately excludes `TYPE_1`: the geometry pass's color attachment
+    /// always resolves (`resolveMode = AVERAGE`), which is a validation
+    /// error — and a hard crash on at least one driver — when the source
+    /// has only one sample. Turning MSAA off entirely would need the
+    /// resolve step itself to become conditional, which this cycle feature
+    /// doesn't attempt.
+    pub fn available_msaa_sample_counts(&self) -> Vec<vk::SampleCountFlags> {
+        let limits =
+            unsafe { self.instance.get_physical_device_properties(self.physical_device) }.limits;
+        let supported = limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts;
+
+        let mut counts = Vec::new();
+        for candidate in [vk::SampleCountFlags::TYPE_2, vk::SampleCountFlags::TYPE_4] {
+            if candidate.as_raw() <= MAX_MSAA_SAMPLES.as_raw() && supported.contains(candidate) {
+                counts.push(candidate);
+            }
+        }
+        counts
+    }
+
+    /// Changes the sample count `Renderer` will use for its depth/MSAA color
+    /// targets. Callers are expected to pass a value from
+    /// `available_msaa_sample_counts`; this only records the new value; it's
+    /// `Renderer::on_sample_count_change`'s job to actually recreate the
+    /// targets at the new count.
+    pub fn set_msaa_samples(&mut self, sample_count: vk::SampleCountFlags) {
+        self.msaa_samples = sample_count;
     }
 
     /// `Some` when `VK_EXT_extended_dynamic_state3` is available, letting
@@ -291,6 +356,110 @@ impl VulkanDevice {
     /// the meshlet pipeline and issue `cmd_draw_mesh_tasks`.
     pub fn mesh_shader(&self) -> Option<&ash::ext::mesh_shader::Device> {
         self.mesh_shader.as_ref()
+    }
+
+    /// The bindless descriptor-buffer layer backing set 0 of every pipeline
+    /// that samples through it. `Renderer` needs `layout()` when building a
+    /// pipeline layout and `bind()` once per frame before issuing draws.
+    pub fn bindless(&self) -> &BindlessDescriptors {
+        &self.bindless
+    }
+
+    /// Uploads `rgba8` into a fresh sampled 2D texture and registers it in
+    /// the bindless `SampledImage2D` binding, returning the handle whose
+    /// `index()` is the descriptor-array slot shaders read through
+    /// (`gTextures[NonUniformResourceIndex(index)]` in `geometry.slang`).
+    pub fn register_texture(
+        &mut self,
+        name: &str,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+    ) -> Result<ImageViewHandle, DeviceError> {
+        debug_assert_eq!(
+            rgba8.len(),
+            width as usize * height as usize * 4,
+            "rgba8 length must be width * height * 4 bytes"
+        );
+
+        let image = self.create_image(&ImageProps {
+            format: crate::bindless::DEFAULT_IMAGE_FORMAT,
+            width,
+            height,
+            array_layers: 1,
+            cube_compatible: false,
+            usage: vk::ImageUsageFlags::SAMPLED,
+            debug_name: name,
+        })?;
+
+        let vk_image = {
+            let ImageImpl(vk_image, _) = self
+                .images
+                .get(image)
+                .expect("image was just created by create_image")
+                .native;
+            vk_image
+        };
+        crate::bindless::transition_and_seed_image(
+            &self.device,
+            &self.allocator,
+            self.command_pool,
+            self.graphics_queue,
+            vk_image,
+            vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
+            vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            Some(rgba8),
+        )?;
+
+        self.create_image_view(&ImageViewProps {
+            image,
+            format: crate::bindless::DEFAULT_IMAGE_FORMAT,
+            kind: ImageViewKind::Sampled,
+            debug_name: name,
+        })
+    }
+
+    /// Writes `view` (a `vk::ImageView` this device does *not* own — e.g.
+    /// `Renderer`'s per-frame HDR resolve view) into a freshly reserved
+    /// bindless `SampledImage2D` slot, returning its handle. Unlike
+    /// `register_texture`, there is no backing `Image`/upload: the caller
+    /// already created `view` against an image it manages (and destroys)
+    /// itself, so this only threads it through the same bindless
+    /// descriptor-array plumbing every other sampled view uses.
+    pub fn register_external_image_view(
+        &mut self,
+        view: vk::ImageView,
+        debug_name: &str,
+    ) -> ImageViewHandle {
+        let record = ImageViewRecord {
+            debug_name: debug_name.to_string(),
+            native: ImageViewImpl(view, vk::ImageViewType::TYPE_2D),
+        };
+        self.image_views.insert(
+            &self.bindless,
+            record,
+            view,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )
+    }
+
+    /// Resets `handle`'s bindless slot back to the layer's default image,
+    /// without destroying the underlying `vk::ImageView` — the counterpart to
+    /// `register_external_image_view`, for callers that own and destroy that
+    /// view themselves (unlike `destroy_image_view`, which also destroys it).
+    pub fn unregister_external_image_view(&mut self, handle: ImageViewHandle) {
+        self.image_views.remove(&self.bindless, handle);
     }
 
     /// Registers `name`'s geometry into the shared static vertex/index
@@ -787,9 +956,22 @@ impl VulkanDevice {
             return Err(DeviceError::DeviceCreation(vk::Result::ERROR_EXTENSION_NOT_PRESENT));
         }
 
+        // Required, not optional: `Renderer`'s pipeline creation always uses
+        // the maintenance5 inline-SPIR-V path (a `VkShaderModuleCreateInfo`
+        // chained into each `PipelineShaderStageCreateInfo`, no standalone
+        // `vk::ShaderModule`), so a missing extension here must fail device
+        // creation up front rather than let pipeline creation fail later.
+        let supports_maintenance5 = supported_extensions
+            .iter()
+            .any(|ext| ext.extension_name_as_c_str() == Ok(ash::khr::maintenance5::NAME));
+        if !supports_maintenance5 {
+            return Err(DeviceError::DeviceCreation(vk::Result::ERROR_EXTENSION_NOT_PRESENT));
+        }
+
         let mut device_extensions = vec![
             ash::khr::swapchain::NAME.as_ptr(),
             ash::ext::descriptor_buffer::NAME.as_ptr(),
+            ash::khr::maintenance5::NAME.as_ptr(),
         ];
         if supports_eds3 {
             device_extensions.push(ash::ext::extended_dynamic_state3::NAME.as_ptr());
@@ -812,10 +994,18 @@ impl VulkanDevice {
         // descriptor set layout's PARTIALLY_BOUND binding flags
         // (`BindlessDescriptors::create_layout`) — `descriptor_indexing`
         // alone is a separate, unrelated feature bit and does not imply it.
+        // runtime_descriptor_array: `geometry.slang`'s `Texture2D gTextures[]`/
+        // `SamplerState gSamplers[]` are unbounded arrays, which SPIR-V's
+        // RuntimeDescriptorArray capability (and this feature) gate.
+        // shader_sampled_image_array_non_uniform_indexing: required for
+        // `NonUniformResourceIndex`-wrapped indices into those same arrays
+        // (both binding 0's SAMPLED_IMAGE and binding 3's SAMPLER type).
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
             .descriptor_indexing(true)
             .descriptor_binding_partially_bound(true)
+            .runtime_descriptor_array(true)
+            .shader_sampled_image_array_non_uniform_indexing(true)
             .scalar_block_layout(true);
 
         // shader_draw_parameters backs SPIR-V's DrawParameters capability,
@@ -852,6 +1042,9 @@ impl VulkanDevice {
         let mut descriptor_buffer_features =
             vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
 
+        let mut maintenance5_features =
+            vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
+
         let mut create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(std::slice::from_ref(&queue_create_info))
             .enabled_extension_names(&device_extensions)
@@ -859,7 +1052,8 @@ impl VulkanDevice {
             .push_next(&mut features11)
             .push_next(&mut features12)
             .push_next(&mut features13)
-            .push_next(&mut descriptor_buffer_features);
+            .push_next(&mut descriptor_buffer_features)
+            .push_next(&mut maintenance5_features);
         if supports_eds3 {
             create_info = create_info.push_next(&mut eds3_features);
         }
@@ -1472,6 +1666,43 @@ impl Drop for VulkanDevice {
             for (h, r) in self.buffers.iter_live() {
                 log::warn!("  {h:?} \"{}\" ({} bytes)", r.debug_name, r.size_bytes);
             }
+        }
+
+        // Unlike `self.buffers` above, live entries here aren't leaks: images/
+        // views/samplers registered via `register_texture`/`create_sampler`
+        // are meant to live for the app's lifetime, so shutdown just tears
+        // them all down. Collected into `Vec`s first since each `destroy_*`
+        // call needs `&mut self` (it resets the resource's bindless slot),
+        // which can't happen while `iter_live()` still borrows the pool. Must
+        // run before `self.bindless.destroy` below, since resetting a slot
+        // writes into the bindless descriptor buffer that call frees.
+        for handle in self.image_views.iter_live().map(|(h, _)| h).collect::<Vec<_>>() {
+            self.destroy_image_view(handle);
+        }
+        for handle in self
+            .storage_image_views
+            .iter_live()
+            .map(|(h, _)| h)
+            .collect::<Vec<_>>()
+        {
+            self.destroy_storage_image_view(handle);
+        }
+        for handle in self.cube_image_views.iter_live().map(|(h, _)| h).collect::<Vec<_>>() {
+            self.destroy_cube_image_view(handle);
+        }
+        for handle in self.samplers.iter_live().map(|(h, _)| h).collect::<Vec<_>>() {
+            self.destroy_sampler(handle);
+        }
+        for handle in self
+            .comparison_samplers
+            .iter_live()
+            .map(|(h, _)| h)
+            .collect::<Vec<_>>()
+        {
+            self.destroy_comparison_sampler(handle);
+        }
+        for handle in self.images.iter_live().map(|(h, _)| h).collect::<Vec<_>>() {
+            self.destroy_image(handle);
         }
 
         // Must run before the allocator is torn down below, and while

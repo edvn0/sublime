@@ -5,6 +5,7 @@ use bytemuck::{Pod, Zeroable};
 pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
+    pub uv: [f32; 2],
 }
 
 /// Per-instance model matrix, compressed to a 3x4 affine transform: each of the

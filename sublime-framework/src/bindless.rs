@@ -198,7 +198,11 @@ impl DefaultResources {
     }
 
     fn destroy(&mut self, device: &ash::Device, allocator: &vk_mem::Allocator) {
-        for image in [&mut self.sampled_image_2d, &mut self.storage_image, &mut self.sampled_image_cube] {
+        for image in [
+            &mut self.sampled_image_2d,
+            &mut self.storage_image,
+            &mut self.sampled_image_cube,
+        ] {
             unsafe {
                 device.destroy_image_view(image.view, None);
                 allocator.destroy_image(image.image, &mut image.allocation);
@@ -215,7 +219,7 @@ impl DefaultResources {
 /// storage-image format yet (see spec point 5); this is a sane general-
 /// purpose choice shared with the sampled defaults, not a match against a
 /// real shader declaration.
-const DEFAULT_IMAGE_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+pub(crate) const DEFAULT_IMAGE_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
 fn create_default_image(
     device: &ash::Device,
@@ -234,7 +238,11 @@ fn create_default_image(
         .flags(create_flags)
         .image_type(vk::ImageType::TYPE_2D)
         .format(format)
-        .extent(vk::Extent3D { width: 1, height: 1, depth: 1 })
+        .extent(vk::Extent3D {
+            width: 1,
+            height: 1,
+            depth: 1,
+        })
         .mip_levels(1)
         .array_layers(array_layers)
         .samples(vk::SampleCountFlags::TYPE_1)
@@ -265,30 +273,43 @@ fn create_default_image(
     let view = unsafe { device.create_image_view(&view_info, None) }
         .map_err(DeviceError::PipelineCreation)?;
 
-    transition_and_seed_default_image(
+    transition_and_seed_image(
         device,
         allocator,
         command_pool,
         queue,
         image,
+        vk::Extent3D {
+            width: 1,
+            height: 1,
+            depth: 1,
+        },
         subresource_range,
         final_layout,
         pixel_data,
     )?;
 
-    Ok(DefaultImage { image, allocation, view })
+    Ok(DefaultImage {
+        image,
+        allocation,
+        view,
+    })
 }
 
 /// Runs a one-shot command buffer that copies `pixel_data` (if any) into
 /// `image` via a staging buffer, then transitions it from `UNDEFINED` to
 /// `final_layout` — default bindless slots need a specific layout, not just
-/// data, unlike `upload_via_staging_raw`'s buffers.
-fn transition_and_seed_default_image(
+/// data, unlike `upload_via_staging_raw`'s buffers. `pub(crate)` since
+/// `VulkanDevice::register_texture` (`vk_device.rs`) reuses this for
+/// arbitrary-size textures rather than duplicating the staging/barrier
+/// dance for a second image size.
+pub(crate) fn transition_and_seed_image(
     device: &ash::Device,
     allocator: &vk_mem::Allocator,
     command_pool: vk::CommandPool,
     queue: vk::Queue,
     image: vk::Image,
+    extent: vk::Extent3D,
     subresource_range: vk::ImageSubresourceRange,
     final_layout: vk::ImageLayout,
     pixel_data: Option<&[u8]>,
@@ -307,8 +328,8 @@ fn transition_and_seed_default_image(
             .allocate_command_buffers(&alloc_info)
             .map_err(DeviceError::CommandSubmission)?[0];
 
-        let begin_info =
-            vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         device
             .begin_command_buffer(command_buffer, &begin_info)
             .map_err(DeviceError::CommandSubmission)?;
@@ -324,7 +345,8 @@ fn transition_and_seed_default_image(
             .subresource_range(subresource_range);
         device.cmd_pipeline_barrier2(
             command_buffer,
-            &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_transfer_dst)),
+            &vk::DependencyInfo::default()
+                .image_memory_barriers(std::slice::from_ref(&to_transfer_dst)),
         );
 
         if let Some((staging_buffer, _)) = &staging {
@@ -335,7 +357,7 @@ fn transition_and_seed_default_image(
                     base_array_layer: subresource_range.base_array_layer,
                     layer_count: subresource_range.layer_count,
                 })
-                .image_extent(vk::Extent3D { width: 1, height: 1, depth: 1 });
+                .image_extent(extent);
             device.cmd_copy_buffer_to_image(
                 command_buffer,
                 *staging_buffer,
@@ -363,7 +385,8 @@ fn transition_and_seed_default_image(
             .end_command_buffer(command_buffer)
             .map_err(DeviceError::CommandSubmission)?;
 
-        let submit_info = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&command_buffer));
+        let submit_info =
+            vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&command_buffer));
         let submit_result = device
             .queue_submit(queue, std::slice::from_ref(&submit_info), vk::Fence::null())
             .and_then(|()| device.queue_wait_idle(queue))
@@ -394,8 +417,9 @@ fn create_staging_buffer(
             | vk_mem::AllocationCreateFlags::HOST_ACCESS_SEQUENTIAL_WRITE,
         ..Default::default()
     };
-    let (buffer, allocation) = unsafe { allocator.create_buffer(&staging_info, &staging_alloc_info) }
-        .map_err(DeviceError::ResourceAllocation)?;
+    let (buffer, allocation) =
+        unsafe { allocator.create_buffer(&staging_info, &staging_alloc_info) }
+            .map_err(DeviceError::ResourceAllocation)?;
     let mapped = allocator.get_allocation_info(&allocation).mapped_data as *mut u8;
     debug_assert!(!mapped.is_null(), "staging allocation was not mapped");
     unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), mapped, data.len()) };
@@ -443,7 +467,9 @@ struct DescriptorSizes {
 impl DescriptorSizes {
     fn size_of(&self, binding: BindlessBinding) -> usize {
         match binding {
-            BindlessBinding::SampledImage2D | BindlessBinding::SampledImageCube => self.sampled_image,
+            BindlessBinding::SampledImage2D | BindlessBinding::SampledImageCube => {
+                self.sampled_image
+            }
             BindlessBinding::StorageImage => self.storage_image,
             BindlessBinding::Sampler | BindlessBinding::ComparisonSampler => self.sampler,
         }
@@ -505,10 +531,15 @@ fn create_generation(
     // explicit flush relies on the allocation actually being coherent, not
     // just host-visible — fail loudly rather than silently corrupting writes
     // on a driver/memory-type combination that isn't.
-    let memory_type =
-        unsafe { allocator.get_memory_properties() }.memory_types[allocation_info.memory_type as usize];
-    if !memory_type.property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT) {
-        return Err(DeviceError::ResourceAllocation(vk::Result::ERROR_MEMORY_MAP_FAILED));
+    let memory_type = unsafe { allocator.get_memory_properties() }.memory_types
+        [allocation_info.memory_type as usize];
+    if !memory_type
+        .property_flags
+        .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+    {
+        return Err(DeviceError::ResourceAllocation(
+            vk::Result::ERROR_MEMORY_MAP_FAILED,
+        ));
     }
 
     let device_address = unsafe {
@@ -516,12 +547,16 @@ fn create_generation(
     };
 
     let mapped_data = allocation_info.mapped_data as *mut u8;
-    debug_assert!(!mapped_data.is_null(), "descriptor buffer allocation was not mapped");
+    debug_assert!(
+        !mapped_data.is_null(),
+        "descriptor buffer allocation was not mapped"
+    );
 
     let mut binding_offsets = [0 as vk::DeviceSize; 5];
     for &binding in &BindlessBinding::ALL {
         binding_offsets[binding as usize] = unsafe {
-            descriptor_buffer_device.get_descriptor_set_layout_binding_offset(layout, binding as u32)
+            descriptor_buffer_device
+                .get_descriptor_set_layout_binding_offset(layout, binding as u32)
         };
     }
 
@@ -563,7 +598,8 @@ impl BindlessDescriptors {
     ) -> Result<Self, DeviceError> {
         let layout = Self::create_layout(device, &capacities)?;
         let descriptor_buffer_device = ash::ext::descriptor_buffer::Device::new(instance, device);
-        let (descriptor_sizes, offset_alignment) = query_descriptor_sizes(instance, physical_device);
+        let (descriptor_sizes, offset_alignment) =
+            query_descriptor_sizes(instance, physical_device);
 
         let defaults = DefaultResources::new(device, allocator, command_pool, queue)?;
         let generation = create_generation(
@@ -593,7 +629,7 @@ impl BindlessDescriptors {
         device: &ash::Device,
         capacities: &BindlessCapacities,
     ) -> Result<vk::DescriptorSetLayout, DeviceError> {
-        let bindings: Vec<vk::DescriptorSetLayoutBinding> = BindlessBinding::ALL
+        let bindings = BindlessBinding::ALL
             .iter()
             .map(|&binding| {
                 vk::DescriptorSetLayoutBinding::default()
@@ -602,7 +638,7 @@ impl BindlessDescriptors {
                     .descriptor_count(capacities.get(binding))
                     .stage_flags(vk::ShaderStageFlags::ALL)
             })
-            .collect();
+            .collect::<Vec<_>>();
 
         let binding_flags = vec![vk::DescriptorBindingFlags::PARTIALLY_BOUND; bindings.len()];
         let mut flags_info =
@@ -639,7 +675,9 @@ impl BindlessDescriptors {
                     generation,
                     binding,
                     index,
-                    vk::DescriptorDataEXT { p_sampled_image: &image_info },
+                    vk::DescriptorDataEXT {
+                        p_sampled_image: &image_info,
+                    },
                 );
             }
             BindlessBinding::StorageImage => {
@@ -650,7 +688,9 @@ impl BindlessDescriptors {
                     generation,
                     binding,
                     index,
-                    vk::DescriptorDataEXT { p_storage_image: &image_info },
+                    vk::DescriptorDataEXT {
+                        p_storage_image: &image_info,
+                    },
                 );
             }
             BindlessBinding::SampledImageCube => {
@@ -661,7 +701,9 @@ impl BindlessDescriptors {
                     generation,
                     binding,
                     index,
-                    vk::DescriptorDataEXT { p_sampled_image: &image_info },
+                    vk::DescriptorDataEXT {
+                        p_sampled_image: &image_info,
+                    },
                 );
             }
             BindlessBinding::Sampler => {
@@ -670,7 +712,9 @@ impl BindlessDescriptors {
                     generation,
                     binding,
                     index,
-                    vk::DescriptorDataEXT { p_sampler: &sampler },
+                    vk::DescriptorDataEXT {
+                        p_sampler: &sampler,
+                    },
                 );
             }
             BindlessBinding::ComparisonSampler => {
@@ -679,7 +723,9 @@ impl BindlessDescriptors {
                     generation,
                     binding,
                     index,
-                    vk::DescriptorDataEXT { p_sampler: &sampler },
+                    vk::DescriptorDataEXT {
+                        p_sampler: &sampler,
+                    },
                 );
             }
         }
@@ -700,7 +746,10 @@ impl BindlessDescriptors {
         let mut bytes = vec![0u8; size];
         let mut info = vk::DescriptorGetInfoEXT::default().ty(binding.descriptor_type());
         info.data = data;
-        unsafe { self.descriptor_buffer_device.get_descriptor(&info, &mut bytes) };
+        unsafe {
+            self.descriptor_buffer_device
+                .get_descriptor(&info, &mut bytes)
+        };
 
         let offset = generation.binding_offsets[binding as usize] as usize + index as usize * size;
         unsafe {
@@ -712,13 +761,22 @@ impl BindlessDescriptors {
         self.layout
     }
 
-    pub fn write_sampled_image_2d(&self, handle: ImageViewHandle, view: vk::ImageView, layout: vk::ImageLayout) {
-        let image_info = vk::DescriptorImageInfo::default().image_view(view).image_layout(layout);
+    pub fn write_sampled_image_2d(
+        &self,
+        handle: ImageViewHandle,
+        view: vk::ImageView,
+        layout: vk::ImageLayout,
+    ) {
+        let image_info = vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(layout);
         self.write_descriptor_bytes(
             &self.generation,
             BindlessBinding::SampledImage2D,
             handle.index(),
-            vk::DescriptorDataEXT { p_sampled_image: &image_info },
+            vk::DescriptorDataEXT {
+                p_sampled_image: &image_info,
+            },
         );
     }
 
@@ -728,12 +786,16 @@ impl BindlessDescriptors {
         view: vk::ImageView,
         layout: vk::ImageLayout,
     ) {
-        let image_info = vk::DescriptorImageInfo::default().image_view(view).image_layout(layout);
+        let image_info = vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(layout);
         self.write_descriptor_bytes(
             &self.generation,
             BindlessBinding::StorageImage,
             handle.index(),
-            vk::DescriptorDataEXT { p_storage_image: &image_info },
+            vk::DescriptorDataEXT {
+                p_storage_image: &image_info,
+            },
         );
     }
 
@@ -743,12 +805,16 @@ impl BindlessDescriptors {
         view: vk::ImageView,
         layout: vk::ImageLayout,
     ) {
-        let image_info = vk::DescriptorImageInfo::default().image_view(view).image_layout(layout);
+        let image_info = vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(layout);
         self.write_descriptor_bytes(
             &self.generation,
             BindlessBinding::SampledImageCube,
             handle.index(),
-            vk::DescriptorDataEXT { p_sampled_image: &image_info },
+            vk::DescriptorDataEXT {
+                p_sampled_image: &image_info,
+            },
         );
     }
 
@@ -757,7 +823,9 @@ impl BindlessDescriptors {
             &self.generation,
             BindlessBinding::Sampler,
             handle.index(),
-            vk::DescriptorDataEXT { p_sampler: &sampler },
+            vk::DescriptorDataEXT {
+                p_sampler: &sampler,
+            },
         );
     }
 
@@ -766,7 +834,9 @@ impl BindlessDescriptors {
             &self.generation,
             BindlessBinding::ComparisonSampler,
             handle.index(),
-            vk::DescriptorDataEXT { p_sampler: &sampler },
+            vk::DescriptorDataEXT {
+                p_sampler: &sampler,
+            },
         );
     }
 
@@ -774,15 +844,27 @@ impl BindlessDescriptors {
     // binding's default-resource lookup a second time — see spec point 5's
     // "pick one approach, be consistent across all five".
     pub fn reset_sampled_image_2d(&self, handle: ImageViewHandle) {
-        self.write_default(&self.generation, BindlessBinding::SampledImage2D, handle.index());
+        self.write_default(
+            &self.generation,
+            BindlessBinding::SampledImage2D,
+            handle.index(),
+        );
     }
 
     pub fn reset_storage_image(&self, handle: StorageImageViewHandle) {
-        self.write_default(&self.generation, BindlessBinding::StorageImage, handle.index());
+        self.write_default(
+            &self.generation,
+            BindlessBinding::StorageImage,
+            handle.index(),
+        );
     }
 
     pub fn reset_sampled_image_cube(&self, handle: CubeImageViewHandle) {
-        self.write_default(&self.generation, BindlessBinding::SampledImageCube, handle.index());
+        self.write_default(
+            &self.generation,
+            BindlessBinding::SampledImageCube,
+            handle.index(),
+        );
     }
 
     pub fn reset_sampler(&self, handle: SamplerHandle) {
@@ -790,7 +872,11 @@ impl BindlessDescriptors {
     }
 
     pub fn reset_comparison_sampler(&self, handle: ComparisonSamplerHandle) {
-        self.write_default(&self.generation, BindlessBinding::ComparisonSampler, handle.index());
+        self.write_default(
+            &self.generation,
+            BindlessBinding::ComparisonSampler,
+            handle.index(),
+        );
     }
 
     /// Binds set 0's descriptor buffer and offsets, replacing
@@ -815,14 +901,15 @@ impl BindlessDescriptors {
         unsafe {
             self.descriptor_buffer_device
                 .cmd_bind_descriptor_buffers(command_buffer, std::slice::from_ref(&binding_info));
-            self.descriptor_buffer_device.cmd_set_descriptor_buffer_offsets(
-                command_buffer,
-                bind_point,
-                pipeline_layout,
-                first_set,
-                &[0],
-                &[0],
-            );
+            self.descriptor_buffer_device
+                .cmd_set_descriptor_buffer_offsets(
+                    command_buffer,
+                    bind_point,
+                    pipeline_layout,
+                    first_set,
+                    &[0],
+                    &[0],
+                );
         }
     }
 
@@ -863,9 +950,13 @@ impl BindlessDescriptors {
         let grown = BindlessCapacities {
             sampled_images_2d: required.sampled_images_2d.max(current.sampled_images_2d),
             storage_images: required.storage_images.max(current.storage_images),
-            sampled_images_cube: required.sampled_images_cube.max(current.sampled_images_cube),
+            sampled_images_cube: required
+                .sampled_images_cube
+                .max(current.sampled_images_cube),
             samplers: required.samplers.max(current.samplers),
-            comparison_samplers: required.comparison_samplers.max(current.comparison_samplers),
+            comparison_samplers: required
+                .comparison_samplers
+                .max(current.comparison_samplers),
         };
 
         let new_layout = Self::create_layout(device, &grown)?;
@@ -937,7 +1028,9 @@ impl BindlessDescriptors {
         }
         self.retiring.clear();
 
-        unsafe { allocator.destroy_buffer(self.generation.buffer, &mut self.generation.allocation) };
+        unsafe {
+            allocator.destroy_buffer(self.generation.buffer, &mut self.generation.allocation)
+        };
         self.defaults.destroy(device, allocator);
         unsafe { device.destroy_descriptor_set_layout(self.layout, None) };
     }
@@ -948,12 +1041,22 @@ impl BindlessDescriptors {
 /// tag maps to, since those methods take distinct handle types rather than
 /// one generic one.
 pub trait BindlessImageBinding: Sized {
-    fn write(bindless: &BindlessDescriptors, handle: Handle<Self>, view: vk::ImageView, layout: vk::ImageLayout);
+    fn write(
+        bindless: &BindlessDescriptors,
+        handle: Handle<Self>,
+        view: vk::ImageView,
+        layout: vk::ImageLayout,
+    );
     fn reset(bindless: &BindlessDescriptors, handle: Handle<Self>);
 }
 
 impl BindlessImageBinding for ImageViewTag {
-    fn write(bindless: &BindlessDescriptors, handle: ImageViewHandle, view: vk::ImageView, layout: vk::ImageLayout) {
+    fn write(
+        bindless: &BindlessDescriptors,
+        handle: ImageViewHandle,
+        view: vk::ImageView,
+        layout: vk::ImageLayout,
+    ) {
         bindless.write_sampled_image_2d(handle, view, layout);
     }
     fn reset(bindless: &BindlessDescriptors, handle: ImageViewHandle) {
@@ -962,7 +1065,12 @@ impl BindlessImageBinding for ImageViewTag {
 }
 
 impl BindlessImageBinding for StorageImageViewTag {
-    fn write(bindless: &BindlessDescriptors, handle: StorageImageViewHandle, view: vk::ImageView, layout: vk::ImageLayout) {
+    fn write(
+        bindless: &BindlessDescriptors,
+        handle: StorageImageViewHandle,
+        view: vk::ImageView,
+        layout: vk::ImageLayout,
+    ) {
         bindless.write_storage_image(handle, view, layout);
     }
     fn reset(bindless: &BindlessDescriptors, handle: StorageImageViewHandle) {
@@ -971,7 +1079,12 @@ impl BindlessImageBinding for StorageImageViewTag {
 }
 
 impl BindlessImageBinding for CubeImageViewTag {
-    fn write(bindless: &BindlessDescriptors, handle: CubeImageViewHandle, view: vk::ImageView, layout: vk::ImageLayout) {
+    fn write(
+        bindless: &BindlessDescriptors,
+        handle: CubeImageViewHandle,
+        view: vk::ImageView,
+        layout: vk::ImageLayout,
+    ) {
         bindless.write_sampled_image_cube(handle, view, layout);
     }
     fn reset(bindless: &BindlessDescriptors, handle: CubeImageViewHandle) {
@@ -1004,7 +1117,11 @@ impl<Tag: BindlessImageBinding> BindlessImagePool<Tag> {
         handle
     }
 
-    pub fn remove(&mut self, bindless: &BindlessDescriptors, handle: Handle<Tag>) -> Option<ImageViewRecord> {
+    pub fn remove(
+        &mut self,
+        bindless: &BindlessDescriptors,
+        handle: Handle<Tag>,
+    ) -> Option<ImageViewRecord> {
         let record = self.pool.remove(handle);
         if record.is_some() {
             Tag::reset(bindless, handle);
@@ -1047,7 +1164,11 @@ impl BindlessSamplerBinding for SamplerTag {
 }
 
 impl BindlessSamplerBinding for ComparisonSamplerTag {
-    fn write(bindless: &BindlessDescriptors, handle: ComparisonSamplerHandle, sampler: vk::Sampler) {
+    fn write(
+        bindless: &BindlessDescriptors,
+        handle: ComparisonSamplerHandle,
+        sampler: vk::Sampler,
+    ) {
         bindless.write_comparison_sampler(handle, sampler);
     }
     fn reset(bindless: &BindlessDescriptors, handle: ComparisonSamplerHandle) {
@@ -1072,7 +1193,11 @@ impl<Tag: BindlessSamplerBinding> BindlessSamplerPool<Tag> {
         handle
     }
 
-    pub fn remove(&mut self, bindless: &BindlessDescriptors, handle: Handle<Tag>) -> Option<vk::Sampler> {
+    pub fn remove(
+        &mut self,
+        bindless: &BindlessDescriptors,
+        handle: Handle<Tag>,
+    ) -> Option<vk::Sampler> {
         let sampler = self.pool.remove(handle);
         if sampler.is_some() {
             Tag::reset(bindless, handle);
@@ -1082,6 +1207,10 @@ impl<Tag: BindlessSamplerBinding> BindlessSamplerPool<Tag> {
 
     pub fn get(&self, handle: Handle<Tag>) -> Option<&vk::Sampler> {
         self.pool.get(handle)
+    }
+
+    pub fn iter_live(&self) -> impl Iterator<Item = (Handle<Tag>, &vk::Sampler)> {
+        self.pool.iter_live()
     }
 
     pub fn live_count(&self) -> usize {

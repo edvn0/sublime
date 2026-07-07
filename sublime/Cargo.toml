@@ -9,5 +9,6 @@ env_logger = "0.11.11"
 glam = "0.33.2"
 hecs = "0.11.0"
 image = "0.25.6"
+log = "0.4.33"
 sublime-framework = { path = "../sublime-framework" }
 winit = "0.30.13"
