@@ -45,6 +45,15 @@ pub enum AlphaMode {
     Blend = 2,
 }
 
+/// `Material::shadow_flags` bit for "this material's geometry is drawn into
+/// the shadow cascades" — cleared to opt a material out of casting (e.g. a
+/// small decorative prop where the cost/quality tradeoff isn't worth it).
+pub const SHADOW_FLAG_CASTS: u32 = 1 << 0;
+/// `Material::shadow_flags` bit for "this material samples the shadow
+/// cascades while shading" — cleared to opt a material out of receiving
+/// (e.g. a self-illuminated surface that shouldn't be able to self-shadow).
+pub const SHADOW_FLAG_RECEIVES: u32 = 1 << 1;
+
 /// Surface shading parameters read by `geometry.slang`'s fragment stage
 /// through a buffer-device-address pointer, indexed by each instance's
 /// resolved material index. Field order/types must match Slang's natural
@@ -79,6 +88,10 @@ pub struct Material {
     pub ao_index: u32,
     /// Bindless `SampledImage2D` slot added directly to the final color.
     pub emissive_index: u32,
+    /// `SHADOW_FLAG_CASTS`/`SHADOW_FLAG_RECEIVES`, combined with `|`. Kept as
+    /// an explicit per-material opt-in/opt-out rather than derived from
+    /// `alpha_mode`, so call sites control shadow behavior directly.
+    pub shadow_flags: u32,
 }
 
 impl Default for Material {
@@ -100,6 +113,7 @@ impl Default for Material {
             normal_index: DEFAULT_NORMAL_INDEX,
             ao_index: DEFAULT_AO_INDEX,
             emissive_index: DEFAULT_EMISSIVE_INDEX,
+            shadow_flags: SHADOW_FLAG_CASTS | SHADOW_FLAG_RECEIVES,
         }
     }
 }

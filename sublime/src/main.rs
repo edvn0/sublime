@@ -632,6 +632,14 @@ impl ApplicationHandler for App {
                 "ground",
                 Material {
                     base_color: [GROUND_ALBEDO[0], GROUND_ALBEDO[1], GROUND_ALBEDO[2], 1.0],
+                    // A large flat receiver has no business also casting onto
+                    // itself: at grazing sun angles this self-shadowed at the
+                    // scale of a shadow-map texel, showing up as a large,
+                    // blocky, hard-edged "shadow" with no relation to any
+                    // actual occluder (`sublime_framework::SHADOW_FLAG_RECEIVES`
+                    // stays set — the ground still receives shadows cast by
+                    // houses/etc).
+                    shadow_flags: sublime_framework::SHADOW_FLAG_RECEIVES,
                     ..Material::default()
                 },
             );

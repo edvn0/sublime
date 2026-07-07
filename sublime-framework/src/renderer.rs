@@ -15,7 +15,7 @@ use crate::device::{
     BufferHandle, BufferRecord, BufferTag, GPUDevice, ImageViewHandle, SamplerHandle,
 };
 use crate::device_error::DeviceError;
-use crate::material::{AlphaMode, Material};
+use crate::material::{AlphaMode, Material, SHADOW_FLAG_CASTS};
 use crate::mesh::{MeshletStaticMesh, StaticMesh};
 use crate::object_pool::Pool;
 use crate::scene::{MaterialOverride, Mesh, MeshletDraw, Scene, Transform};
@@ -24,11 +24,18 @@ use crate::vertex::{InstanceData, Vertex};
 use crate::vk_device::VulkanDevice;
 
 const SHADER_SEARCH_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders");
+/// Shared Slang modules (`Material`, lighting, VSM shadow sampling, ...)
+/// imported by multiple shader files under `SHADER_SEARCH_DIR` — see
+/// `shaders/include/*.slang`.
+const SHADER_INCLUDE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/include");
 const SHADER_MODULE_NAME: &str = "geometry";
 const VERTEX_ENTRY_POINT: &str = "vertexMain";
 const FRAGMENT_ENTRY_POINT: &str = "fragmentMain";
 const MESHLET_MODULE_NAME: &str = "meshlet";
 const MESH_ENTRY_POINT: &str = "meshMain";
+const SHADOW_MODULE_NAME: &str = "shadow";
+const SHADOW_MESHLET_MODULE_NAME: &str = "shadow_meshlet";
+const BLUR_MODULE_NAME: &str = "blur";
 /// Slang's default SPIR-V codegen renames every entry point to `main`
 /// regardless of its Slang-side name (`vulkan_use_entry_point_name` would
 /// preserve the original name, but isn't enabled here), so both pipeline
@@ -79,8 +86,11 @@ enum PipelineVariant {
 /// (`Renderer::pipelines`/`meshlet_pipelines`) and draw order use: opaque and
 /// mask geometry both write depth and are order-independent, so they draw
 /// first; blend draws last, depth-tested but not depth-writing, unsorted.
-const PIPELINE_VARIANTS: [PipelineVariant; 3] =
-    [PipelineVariant::Opaque, PipelineVariant::Mask, PipelineVariant::Blend];
+const PIPELINE_VARIANTS: [PipelineVariant; 3] = [
+    PipelineVariant::Opaque,
+    PipelineVariant::Mask,
+    PipelineVariant::Blend,
+];
 
 impl PipelineVariant {
     fn index(self) -> usize {
@@ -117,16 +127,18 @@ const MAX_MATERIALS: usize = 256;
 /// binding doesn't need a push-constant slot: `main.rs` registers exactly one
 /// real sampler, which always lands in bindless slot 0 (see `Textured`'s
 /// doc comment), so `geometry.slang` reads `gSamplers[0]` directly.
-const PUSH_CONSTANT_SIZE: u32 = 3 * std::mem::size_of::<vk::DeviceAddress>() as u32;
+const PUSH_CONSTANT_SIZE: u32 = 4 * std::mem::size_of::<vk::DeviceAddress>() as u32;
 
-/// Mirrors the `PushConstants` struct in `geometry.slang`: three buffer
-/// device addresses, `frame`, `materials`, then `instances`, in that order.
+/// Mirrors the `PushConstants` struct in `geometry.slang`: four buffer
+/// device addresses, `frame`, `materials`, `instances`, then `cascades`, in
+/// that order.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct PushConstants {
     frame: vk::DeviceAddress,
     materials: vk::DeviceAddress,
     instances: vk::DeviceAddress,
+    cascades: vk::DeviceAddress,
 }
 
 /// The tonemap pass's push constant: the bindless `SampledImage2D` slot for
@@ -156,9 +168,9 @@ const MAX_MESHLET_DRAWS: usize = 64;
 /// transform, material index, meshlet base) lives behind the `instance`
 /// pointer instead of being packed into the push constant directly, so it
 /// isn't subject to constant-buffer vector-packing rules.
-const MESHLET_PUSH_CONSTANT_SIZE: u32 = 7 * std::mem::size_of::<vk::DeviceAddress>() as u32;
+const MESHLET_PUSH_CONSTANT_SIZE: u32 = 8 * std::mem::size_of::<vk::DeviceAddress>() as u32;
 
-/// Mirrors `meshlet.slang`'s `PushConstants`: seven buffer device addresses,
+/// Mirrors `meshlet.slang`'s `PushConstants`: eight buffer device addresses,
 /// in declaration order.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -170,6 +182,41 @@ struct MeshletPushConstants {
     meshlet_vertices: vk::DeviceAddress,
     meshlet_triangles: vk::DeviceAddress,
     instance: vk::DeviceAddress,
+    cascades: vk::DeviceAddress,
+}
+
+/// Mirrors `shadow.slang`'s `PushConstants`: a plain `light_view_proj`
+/// matrix value (not a buffer-device-address pointer — a new one is pushed
+/// before every cascade's draw, so there's no per-frame buffer to point
+/// into), then `materials`/`instances` addresses.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShadowPushConstants {
+    light_view_proj: [f32; 16],
+    materials: vk::DeviceAddress,
+    instances: vk::DeviceAddress,
+}
+
+/// Mirrors `shadow_meshlet.slang`'s `PushConstants`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShadowMeshletPushConstants {
+    light_view_proj: [f32; 16],
+    materials: vk::DeviceAddress,
+    vertices: vk::DeviceAddress,
+    meshlets: vk::DeviceAddress,
+    meshlet_vertices: vk::DeviceAddress,
+    meshlet_triangles: vk::DeviceAddress,
+    instance: vk::DeviceAddress,
+}
+
+/// Mirrors `blur.slang`'s `PushConstants`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct BlurPushConstants {
+    source_index: u32,
+    sampler_index: u32,
+    texel_step: [f32; 2],
 }
 
 /// Mirrors `meshlet.slang`'s `MeshletInstance`, reached through the push
@@ -203,8 +250,9 @@ impl MeshletInstance {
 /// Mirrors `FrameUniforms` in `geometry.slang`, accessed there through a raw
 /// `FrameUniforms*` buffer-device-address pointer rather than a push constant.
 /// Field order/types must match Slang's "natural" (tightly packed) layout for
-/// buffer pointers exactly: offsets 0/64/76/80, no trailing padding — verified
-/// with `slangc -target spirv` + `spirv-dis` against this exact field list.
+/// buffer pointers exactly: offsets 0/64/76/80/84, no trailing padding —
+/// verified with `slangc -target spirv` + `spirv-dis` against this exact
+/// field list.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct FrameUniforms {
@@ -212,6 +260,195 @@ struct FrameUniforms {
     camera_position: [f32; 3],
     time_seconds: f32,
     delta_seconds: f32,
+    /// Unit direction *toward* the sun, computed once here (`sun_direction`)
+    /// rather than separately inside `geometry.slang`/`meshlet.slang` — both
+    /// shaders' lighting and the CPU-side cascade-fitting math
+    /// (`compute_cascades`) must agree on the exact same direction.
+    light_direction: [f32; 3],
+}
+
+/// Radians/second the sun orbits, and the height of its orbit circle above
+/// the XZ plane — matches the constants `geometry.slang`/`meshlet.slang` used
+/// to hardcode this same formula before shadow mapping needed it on the CPU
+/// side too (`compute_cascades`).
+const SUN_ORBIT_SPEED: f32 = 0.0;
+const SUN_ORBIT_HEIGHT: f32 = 0.6;
+
+/// Unit direction toward the sun at `time_seconds`, shared by `FrameUniforms`
+/// (for both shaders' lighting) and `compute_cascades` (for fitting the
+/// shadow cascades to the same light).
+fn sun_direction(time_seconds: f32) -> glam::Vec3 {
+    let angle = time_seconds * SUN_ORBIT_SPEED;
+    glam::Vec3::new(angle.cos(), SUN_ORBIT_HEIGHT, angle.sin()).normalize()
+}
+
+/// Number of shadow cascades, and the (square) resolution of each cascade's
+/// moments/blur-scratch render targets. Fixed rather than runtime-configurable,
+/// matching this project's other fixed-size-array conventions (e.g.
+/// `MESHLET_MAX_VERTICES`).
+const MAX_CASCADES: usize = 4;
+const SHADOW_MAP_RESOLUTION: u32 = 2048;
+/// Blend factor between logarithmic and uniform cascade splitting in
+/// `compute_cascades`'s "practical split scheme": `0.0` = pure uniform
+/// (equal-depth bands), `1.0` = pure logarithmic (equal-*ratio* bands, which
+/// favors near-camera resolution). `0.5` balances the two.
+const CASCADE_SPLIT_LAMBDA: f32 = 0.5;
+
+/// Mirrors `CascadeData` in `geometry.slang`/`meshlet.slang`, reached there
+/// through a raw `CascadeData*` buffer-device-address pointer. Field order
+/// must match Slang's natural (tightly packed) layout exactly, same
+/// contract as `FrameUniforms`/`Material`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CascadeData {
+    light_view_proj: [[f32; 16]; MAX_CASCADES],
+    /// Camera-space distance marking each cascade's far edge (cascade 0's
+    /// near edge is implicitly `camera.near`); `geometry.slang`/
+    /// `meshlet.slang` pick a fragment's cascade by comparing its distance
+    /// from the camera against these, in order.
+    split_depths: [f32; MAX_CASCADES],
+    /// Each cascade's bindless `SampledImage2D` slot for the *current*
+    /// frame-in-flight (`Renderer::render` refreshes these every frame, same
+    /// reasoning as `hdr_resolve_bindless_handles`).
+    shadow_map_indices: [u32; MAX_CASCADES],
+    /// Bindless `Sampler` slot for `shadow_sampler_handle` (`LINEAR`/
+    /// `CLAMP_TO_EDGE`) — distinct from `geometry.slang`'s hardcoded
+    /// material-sampler slot 0, so it's threaded through here instead.
+    shadow_sampler_index: u32,
+}
+
+/// Fits `MAX_CASCADES` light-space view-projection matrices to `camera`'s
+/// current view frustum, split along `[camera.near, camera.far]` via the
+/// "practical split scheme" (a blend of logarithmic and uniform splits, see
+/// `CASCADE_SPLIT_LAMBDA`). Each cascade is fit to a bounding sphere around
+/// that split band's 8 world-space frustum corners, so the ortho box's size
+/// stays constant as the camera rotates (only translating as it moves) —
+/// combined with texel-snapping below, this keeps cascade shadow edges from
+/// "swimming" frame to frame as the camera moves. `shadow_map_index_for(i)`
+/// resolves cascade `i`'s current frame-in-flight bindless handle.
+fn compute_cascades(
+    camera: &Camera,
+    aspect: f32,
+    light_direction: glam::Vec3,
+    shadow_map_index_for: impl Fn(usize) -> u32,
+    shadow_sampler_index: u32,
+) -> CascadeData {
+    let near = camera.near;
+    let far = camera.far;
+
+    let mut split_depths = [0.0f32; MAX_CASCADES];
+    for (i, split) in split_depths.iter_mut().enumerate() {
+        let p = (i + 1) as f32 / MAX_CASCADES as f32;
+        let log_split = near * (far / near).powf(p);
+        let uniform_split = near + (far - near) * p;
+        *split = CASCADE_SPLIT_LAMBDA * log_split + (1.0 - CASCADE_SPLIT_LAMBDA) * uniform_split;
+    }
+
+    // Same view-space axes `Camera::view_proj` builds its view matrix from
+    // (`camera.rs`'s LH, Y-up, +Z-forward convention): `up` derived from
+    // `forward`/`right` the same way `Camera::right`'s doc comment derives
+    // `right` from `WORLD_UP`/`forward`, so the frustum corners below match
+    // exactly what the camera actually renders.
+    let forward = camera.forward();
+    let right = camera.right();
+    let up = forward.cross(right).normalize();
+    let tan_half_fov_y = (camera.fov_y_radians * 0.5).tan();
+
+    let mut light_view_proj = [[0.0f32; 16]; MAX_CASCADES];
+    let mut shadow_map_indices = [0u32; MAX_CASCADES];
+
+    let mut band_near = near;
+    for (i, split_depth) in split_depths.iter().enumerate() {
+        let band_far = *split_depth;
+        let corners = frustum_corners_world(
+            camera.position,
+            forward,
+            right,
+            up,
+            aspect,
+            tan_half_fov_y,
+            band_near,
+            band_far,
+        );
+
+        let corner_count = corners.len() as f32;
+        let center = corners.iter().fold(glam::Vec3::ZERO, |sum, &c| sum + c) / corner_count;
+        let radius = corners
+            .iter()
+            .map(|&c| (c - center).length())
+            .fold(0.0f32, f32::max);
+
+        let light_up = if light_direction.dot(glam::Vec3::Y).abs() > 0.99 {
+            glam::Vec3::Z
+        } else {
+            glam::Vec3::Y
+        };
+        let eye = center + light_direction * radius;
+        let mut light_view = glam::camera::lh::view::look_at_mat4(eye, center, light_up);
+
+        // Texel-snapping: round the light-space XY translation to whole
+        // texel increments so the ortho box moves in fixed steps rather than
+        // sub-texel amounts as the camera moves (see this function's doc
+        // comment).
+        let texel_size = (2.0 * radius) / SHADOW_MAP_RESOLUTION as f32;
+        let origin_light_space = light_view.transform_point3(glam::Vec3::ZERO);
+        let snap = |value: f32| (value / texel_size).round() * texel_size - value;
+        let offset = glam::Vec3::new(snap(origin_light_space.x), snap(origin_light_space.y), 0.0);
+        light_view = glam::Mat4::from_translation(offset) * light_view;
+
+        // Y-down NDC, Z in [0,1], linear (orthographic) — usable directly as
+        // the VSM depth value with no extra linearization (see `shadow.slang`).
+        let light_proj = glam::camera::lh::proj::vulkan::orthographic(
+            -radius,
+            radius,
+            -radius,
+            radius,
+            0.0,
+            2.0 * radius,
+        );
+
+        light_view_proj[i] = (light_proj * light_view).to_cols_array();
+        shadow_map_indices[i] = shadow_map_index_for(i);
+        band_near = band_far;
+    }
+
+    CascadeData {
+        light_view_proj,
+        split_depths,
+        shadow_map_indices,
+        shadow_sampler_index,
+    }
+}
+
+/// The 8 world-space corners of the camera frustum slice between
+/// `near_depth` and `far_depth` along `forward`, using the same `right`/`up`
+/// axes the renderer's actual view matrix uses.
+fn frustum_corners_world(
+    position: glam::Vec3,
+    forward: glam::Vec3,
+    right: glam::Vec3,
+    up: glam::Vec3,
+    aspect: f32,
+    tan_half_fov_y: f32,
+    near_depth: f32,
+    far_depth: f32,
+) -> [glam::Vec3; 8] {
+    let corners_at = |depth: f32| {
+        let half_height = depth * tan_half_fov_y;
+        let half_width = half_height * aspect;
+        let center = position + forward * depth;
+        [
+            center + up * half_height - right * half_width,
+            center + up * half_height + right * half_width,
+            center - up * half_height - right * half_width,
+            center - up * half_height + right * half_width,
+        ]
+    };
+    let near = corners_at(near_depth);
+    let far = corners_at(far_depth);
+    [
+        near[0], near[1], near[2], near[3], far[0], far[1], far[2], far[3],
+    ]
 }
 
 /// A raw VMA-backed buffer, optionally persistently mapped for per-frame CPU writes.
@@ -416,6 +653,52 @@ pub struct Renderer {
     // `meshlet_instance_addresses[frame_index]` (see `Renderer::render`).
     meshlet_instance_buffers: Vec<GpuBuffer>,
     meshlet_instance_addresses: Vec<vk::DeviceAddress>,
+
+    // Shadow cascades (see `compute_cascades`/`CascadeData`). All flat
+    // `Vec`s below are indexed `frame_index * MAX_CASCADES + cascade`
+    // (rather than `Vec<[T; MAX_CASCADES]>`) since several element types
+    // here (`vk_mem::Allocation`) aren't `Copy`, so a fixed-size-array
+    // literal can't be built incrementally the way the flat `Vec` can via
+    // repeated `push`.
+    // Bindless `Sampler` slot for reading shadow moments/blur-scratch
+    // textures: `LINEAR`/`CLAMP_TO_EDGE` (bilinear helps VSM smoothness;
+    // clamping avoids wraparound at a cascade's texture edge), distinct from
+    // both `tonemap_sampler_handle` (`NEAREST`) and the single shared
+    // material sampler `geometry.slang` hardcodes as bindless slot 0.
+    shadow_sampler_handle: SamplerHandle,
+    shadow_pipeline_layout: vk::PipelineLayout,
+    shadow_pipeline: vk::Pipeline,
+    shadow_meshlet_pipeline_layout: Option<vk::PipelineLayout>,
+    shadow_meshlet_pipeline: Option<vk::Pipeline>,
+    blur_pipeline_layout: vk::PipelineLayout,
+    blur_pipeline: vk::Pipeline,
+    // Persistent per-cascade moments targets, sampled by the main
+    // classic/meshlet passes — one bindless handle per (frame-in-flight,
+    // cascade) pair, refreshed into `CascadeData::shadow_map_indices` each
+    // frame (same reasoning as `hdr_resolve_bindless_handles`).
+    shadow_moments_images: Vec<vk::Image>,
+    shadow_moments_allocations: Vec<vk_mem::Allocation>,
+    shadow_moments_views: Vec<vk::ImageView>,
+    shadow_moments_bindless_handles: Vec<ImageViewHandle>,
+    // Blur ping-pong scratch: one per frame-in-flight, reused sequentially
+    // across all `MAX_CASCADES` cascades within that frame (no cross-cascade
+    // dependency, so a single scratch target suffices instead of one per
+    // cascade — see the plan's memory-budget note).
+    shadow_blur_scratch_images: Vec<vk::Image>,
+    shadow_blur_scratch_allocations: Vec<vk_mem::Allocation>,
+    shadow_blur_scratch_views: Vec<vk::ImageView>,
+    shadow_blur_scratch_bindless_handles: Vec<ImageViewHandle>,
+    // Depth-test scratch for the shadow depth passes: also one per
+    // frame-in-flight, reused across cascades (its contents never need to
+    // survive past the cascade that just wrote it, unlike `hdr_resolve`).
+    shadow_depth_scratch_images: Vec<vk::Image>,
+    shadow_depth_scratch_allocations: Vec<vk_mem::Allocation>,
+    shadow_depth_scratch_views: Vec<vk::ImageView>,
+    // Backing storage for `CascadeData`, one per frame in flight, reached
+    // through a buffer-device-address pointer (see `cascade_addresses`),
+    // same pattern as `frame_uniform_buffers`/`material_buffers`.
+    cascade_buffers: Vec<GpuBuffer>,
+    cascade_addresses: Vec<vk::DeviceAddress>,
 }
 
 impl Renderer {
@@ -444,13 +727,13 @@ impl Renderer {
         )?;
 
         let (shader_change_tx, shader_change_rx) = std::sync::mpsc::channel();
-        let mut shader_watcher = new_debouncer(SHADER_RELOAD_DEBOUNCE, shader_change_tx)
-            .map_err(|e| {
+        let mut shader_watcher =
+            new_debouncer(SHADER_RELOAD_DEBOUNCE, shader_change_tx).map_err(|e| {
                 DeviceError::ShaderCompilation(format!("failed to start shader watcher: {e}"))
             })?;
         shader_watcher
             .watcher()
-            .watch(Path::new(SHADER_SEARCH_DIR), RecursiveMode::NonRecursive)
+            .watch(Path::new(SHADER_SEARCH_DIR), RecursiveMode::Recursive)
             .map_err(|e| {
                 DeviceError::ShaderCompilation(format!("failed to watch shader directory: {e}"))
             })?;
@@ -464,6 +747,20 @@ impl Renderer {
         let mut hdr_resolve_images = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         let mut hdr_resolve_allocations = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         let mut hdr_resolve_views = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let shadow_extent = vk::Extent2D {
+            width: SHADOW_MAP_RESOLUTION,
+            height: SHADOW_MAP_RESOLUTION,
+        };
+        let mut shadow_moments_images = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT * MAX_CASCADES);
+        let mut shadow_moments_allocations =
+            Vec::with_capacity(MAX_FRAMES_IN_FLIGHT * MAX_CASCADES);
+        let mut shadow_moments_views = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT * MAX_CASCADES);
+        let mut shadow_blur_scratch_images = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut shadow_blur_scratch_allocations = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut shadow_blur_scratch_views = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut shadow_depth_scratch_images = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut shadow_depth_scratch_allocations = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut shadow_depth_scratch_views = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         for _ in 0..MAX_FRAMES_IN_FLIGHT {
             let (depth_image, depth_allocation, depth_view) =
                 create_depth_target(device, allocator, extent, sample_count)?;
@@ -482,6 +779,31 @@ impl Renderer {
             hdr_resolve_images.push(hdr_resolve_image);
             hdr_resolve_allocations.push(hdr_resolve_allocation);
             hdr_resolve_views.push(hdr_resolve_view);
+
+            for _ in 0..MAX_CASCADES {
+                let (moments_image, moments_allocation, moments_view) =
+                    create_shadow_moments_target(device, allocator, shadow_extent)?;
+                shadow_moments_images.push(moments_image);
+                shadow_moments_allocations.push(moments_allocation);
+                shadow_moments_views.push(moments_view);
+            }
+
+            let (blur_scratch_image, blur_scratch_allocation, blur_scratch_view) =
+                create_shadow_moments_target(device, allocator, shadow_extent)?;
+            shadow_blur_scratch_images.push(blur_scratch_image);
+            shadow_blur_scratch_allocations.push(blur_scratch_allocation);
+            shadow_blur_scratch_views.push(blur_scratch_view);
+
+            let (depth_scratch_image, depth_scratch_allocation, depth_scratch_view) =
+                create_depth_target(
+                    device,
+                    allocator,
+                    shadow_extent,
+                    vk::SampleCountFlags::TYPE_1,
+                )?;
+            shadow_depth_scratch_images.push(depth_scratch_image);
+            shadow_depth_scratch_allocations.push(depth_scratch_allocation);
+            shadow_depth_scratch_views.push(depth_scratch_view);
         }
 
         // Bindless registration (`&mut ctx`): must happen with no outstanding
@@ -492,6 +814,15 @@ impl Renderer {
         let hdr_resolve_bindless_handles: Vec<ImageViewHandle> = hdr_resolve_views
             .iter()
             .map(|&view| ctx.register_external_image_view(view, "renderer.hdr_resolve"))
+            .collect();
+        let shadow_sampler_handle = ctx.create_sampler(&shadow_sampler_info())?;
+        let shadow_moments_bindless_handles: Vec<ImageViewHandle> = shadow_moments_views
+            .iter()
+            .map(|&view| ctx.register_external_image_view(view, "renderer.shadow_moments"))
+            .collect();
+        let shadow_blur_scratch_bindless_handles: Vec<ImageViewHandle> = shadow_blur_scratch_views
+            .iter()
+            .map(|&view| ctx.register_external_image_view(view, "renderer.shadow_blur_scratch"))
             .collect();
 
         let device = ctx.device();
@@ -522,7 +853,7 @@ impl Renderer {
                 FRAGMENT_ENTRY_POINT,
                 &["spirv_1_4", "SPV_EXT_mesh_shader"],
             )?;
-            let layout = create_meshlet_pipeline_layout(device)?;
+            let layout = create_meshlet_pipeline_layout(device, bindless_layout)?;
             let pipelines = create_meshlet_pipeline_variants(
                 device,
                 layout,
@@ -537,6 +868,50 @@ impl Renderer {
             (None, None)
         };
 
+        let (shadow_vertex_spirv, shadow_fragment_spirv) =
+            compile_shaders(SHADOW_MODULE_NAME, VERTEX_ENTRY_POINT, FRAGMENT_ENTRY_POINT)?;
+        let shadow_pipeline_layout = create_shadow_pipeline_layout(device, bindless_layout)?;
+        let shadow_pipeline = create_shadow_pipeline(
+            device,
+            shadow_pipeline_layout,
+            &shadow_vertex_spirv,
+            &shadow_fragment_spirv,
+        )?;
+
+        let (blur_vertex_spirv, blur_fragment_spirv) =
+            compile_shaders(BLUR_MODULE_NAME, VERTEX_ENTRY_POINT, FRAGMENT_ENTRY_POINT)?;
+        let blur_pipeline_layout = create_blur_pipeline_layout(device, bindless_layout)?;
+        let blur_pipeline = create_blur_pipeline(
+            device,
+            blur_pipeline_layout,
+            &blur_vertex_spirv,
+            &blur_fragment_spirv,
+        )?;
+
+        // Additive/optional exactly like the meshlet color pipeline above —
+        // shadow-casting meshlet geometry only needs its own depth pipeline
+        // when the extension (and thus the meshlet pipeline) is supported.
+        let (shadow_meshlet_pipeline_layout, shadow_meshlet_pipeline) =
+            if ctx.mesh_shader().is_some() {
+                let (shadow_mesh_spirv, shadow_meshlet_fragment_spirv) =
+                    compile_shaders_with_capabilities(
+                        SHADOW_MESHLET_MODULE_NAME,
+                        MESH_ENTRY_POINT,
+                        FRAGMENT_ENTRY_POINT,
+                        &["spirv_1_4", "SPV_EXT_mesh_shader"],
+                    )?;
+                let layout = create_shadow_meshlet_pipeline_layout(device, bindless_layout)?;
+                let pipeline = create_shadow_meshlet_pipeline(
+                    device,
+                    layout,
+                    &shadow_mesh_spirv,
+                    &shadow_meshlet_fragment_spirv,
+                )?;
+                (Some(layout), Some(pipeline))
+            } else {
+                (None, None)
+            };
+
         let mut instance_buffers = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         let mut instance_addresses = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         let mut indirect_buffers = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
@@ -546,6 +921,8 @@ impl Renderer {
         let mut material_addresses = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         let mut meshlet_instance_buffers = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         let mut meshlet_instance_addresses = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut cascade_buffers = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut cascade_addresses = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         for _ in 0..MAX_FRAMES_IN_FLIGHT {
             // Storage buffer, not a vertex buffer: `vertexMain` indexes this
             // directly via a buffer-device-address pointer (see
@@ -605,6 +982,18 @@ impl Renderer {
             meshlet_instance_addresses
                 .push(unsafe { device.get_buffer_device_address(&meshlet_instance_address_info) });
             meshlet_instance_buffers.push(meshlet_instance_buffer);
+
+            let cascade_buffer = GpuBuffer::create(
+                allocator,
+                std::mem::size_of::<CascadeData>() as vk::DeviceSize,
+                vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                true,
+            )?;
+            let cascade_address_info =
+                vk::BufferDeviceAddressInfo::default().buffer(cascade_buffer.buffer);
+            cascade_addresses
+                .push(unsafe { device.get_buffer_device_address(&cascade_address_info) });
+            cascade_buffers.push(cascade_buffer);
         }
 
         Ok(Self {
@@ -641,6 +1030,26 @@ impl Renderer {
             meshlet_pipelines,
             meshlet_instance_buffers,
             meshlet_instance_addresses,
+            shadow_sampler_handle,
+            shadow_pipeline_layout,
+            shadow_pipeline,
+            shadow_meshlet_pipeline_layout,
+            shadow_meshlet_pipeline,
+            blur_pipeline_layout,
+            blur_pipeline,
+            shadow_moments_images,
+            shadow_moments_allocations,
+            shadow_moments_views,
+            shadow_moments_bindless_handles,
+            shadow_blur_scratch_images,
+            shadow_blur_scratch_allocations,
+            shadow_blur_scratch_views,
+            shadow_blur_scratch_bindless_handles,
+            shadow_depth_scratch_images,
+            shadow_depth_scratch_allocations,
+            shadow_depth_scratch_views,
+            cascade_buffers,
+            cascade_addresses,
         })
     }
 
@@ -852,6 +1261,40 @@ impl Renderer {
         } else {
             None
         };
+        let (shadow_vertex_spirv, shadow_fragment_spirv) =
+            match compile_shaders(SHADOW_MODULE_NAME, VERTEX_ENTRY_POINT, FRAGMENT_ENTRY_POINT) {
+                Ok(spirv) => spirv,
+                Err(e) => {
+                    log::error!("shader hot-reload: {SHADOW_MODULE_NAME} compile failed: {e}");
+                    return Ok(());
+                }
+            };
+        let (blur_vertex_spirv, blur_fragment_spirv) =
+            match compile_shaders(BLUR_MODULE_NAME, VERTEX_ENTRY_POINT, FRAGMENT_ENTRY_POINT) {
+                Ok(spirv) => spirv,
+                Err(e) => {
+                    log::error!("shader hot-reload: {BLUR_MODULE_NAME} compile failed: {e}");
+                    return Ok(());
+                }
+            };
+        let shadow_meshlet_spirv = if ctx.mesh_shader().is_some() {
+            match compile_shaders_with_capabilities(
+                SHADOW_MESHLET_MODULE_NAME,
+                MESH_ENTRY_POINT,
+                FRAGMENT_ENTRY_POINT,
+                &["spirv_1_4", "SPV_EXT_mesh_shader"],
+            ) {
+                Ok(spirv) => Some(spirv),
+                Err(e) => {
+                    log::error!(
+                        "shader hot-reload: {SHADOW_MESHLET_MODULE_NAME} compile failed: {e}"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         // Same race as `resize`/`on_sample_count_change`: a frame still in
         // flight referencing the old pipelines can't be allowed to overlap
@@ -864,6 +1307,8 @@ impl Renderer {
                 device.destroy_pipeline(pipeline, None);
             }
             device.destroy_pipeline(self.tonemap_pipeline, None);
+            device.destroy_pipeline(self.shadow_pipeline, None);
+            device.destroy_pipeline(self.blur_pipeline, None);
         }
         self.pipelines = create_pipeline_variants(
             device,
@@ -881,9 +1326,20 @@ impl Renderer {
             &tonemap_fragment_spirv,
             self.color_format,
         )?;
+        self.shadow_pipeline = create_shadow_pipeline(
+            device,
+            self.shadow_pipeline_layout,
+            &shadow_vertex_spirv,
+            &shadow_fragment_spirv,
+        )?;
+        self.blur_pipeline = create_blur_pipeline(
+            device,
+            self.blur_pipeline_layout,
+            &blur_vertex_spirv,
+            &blur_fragment_spirv,
+        )?;
 
-        if let (Some(meshlet_spirv), Some(layout)) = (meshlet_spirv, self.meshlet_pipeline_layout)
-        {
+        if let (Some(meshlet_spirv), Some(layout)) = (meshlet_spirv, self.meshlet_pipeline_layout) {
             let (mesh_spirv, meshlet_fragment_spirv) = meshlet_spirv;
             if let Some(old_pipelines) = self.meshlet_pipelines {
                 unsafe {
@@ -900,6 +1356,21 @@ impl Renderer {
                 HDR_FORMAT,
                 self.sample_count,
                 rasterization_samples_dynamic,
+            )?);
+        }
+
+        if let (Some(shadow_meshlet_spirv), Some(layout)) =
+            (shadow_meshlet_spirv, self.shadow_meshlet_pipeline_layout)
+        {
+            let (shadow_mesh_spirv, shadow_meshlet_fragment_spirv) = shadow_meshlet_spirv;
+            if let Some(old_pipeline) = self.shadow_meshlet_pipeline {
+                unsafe { device.destroy_pipeline(old_pipeline, None) };
+            }
+            self.shadow_meshlet_pipeline = Some(create_shadow_meshlet_pipeline(
+                device,
+                layout,
+                &shadow_mesh_spirv,
+                &shadow_meshlet_fragment_spirv,
             )?);
         }
 
@@ -973,16 +1444,24 @@ impl Renderer {
                 .map(|material| PipelineVariant::from_alpha_mode(material.alpha_mode))
                 .unwrap_or(PipelineVariant::Opaque)
         };
+        let resolve_casts_shadow = |material_index: u32| {
+            materials
+                .get(material_index as usize)
+                .map(|material| material.shadow_flags & SHADOW_FLAG_CASTS != 0)
+                .unwrap_or(true)
+        };
 
         // Group entities by the StaticMesh they reference (keyed on its buffer
-        // offsets, since StaticMesh itself isn't Hash/Eq) and by
-        // `PipelineVariant`, so every distinct (mesh, variant) pair drawn this
-        // frame gets one contiguous instance range and one
-        // DrawIndexedIndirectCommand — instances of the same mesh with
-        // different alpha modes (e.g. an opaque and a cutout material sharing
-        // one mesh) end up in separate draws bound to separate pipelines.
-        let mut groups: HashMap<(u32, u32, PipelineVariant), (StaticMesh, Vec<InstanceData>)> =
-            HashMap::new();
+        // offsets, since StaticMesh itself isn't Hash/Eq), by `PipelineVariant`,
+        // and by whether the material casts a shadow, so every distinct
+        // (mesh, variant, casts_shadow) triple drawn this frame gets one
+        // contiguous instance range and one DrawIndexedIndirectCommand —
+        // instances of the same mesh that differ in alpha mode or shadow-cast
+        // flag end up in separate draws.
+        let mut groups: HashMap<
+            (u32, u32, PipelineVariant, bool),
+            (StaticMesh, Vec<InstanceData>),
+        > = HashMap::new();
         let mut total_instances = 0usize;
         'gather: for (transform, mesh, material_override) in scene
             .world
@@ -996,8 +1475,14 @@ impl Renderer {
                 .map(|override_| override_.0)
                 .unwrap_or(mesh.0.material_index);
             let variant = resolve_variant(material_index);
+            let casts_shadow = resolve_casts_shadow(material_index);
             groups
-                .entry((mesh.0.base_vertex, mesh.0.first_index, variant))
+                .entry((
+                    mesh.0.base_vertex,
+                    mesh.0.first_index,
+                    variant,
+                    casts_shadow,
+                ))
                 .or_insert_with(|| (mesh.0, Vec::new()))
                 .1
                 .push(InstanceData::from_model(transform.0, material_index));
@@ -1007,11 +1492,13 @@ impl Renderer {
         // Split `groups` by variant (preserving the fixed `PIPELINE_VARIANTS`
         // order: Opaque, Mask, Blend), so opaque/mask draws — both
         // depth-writing and order-independent — happen before the unsorted
-        // Blend draws.
-        let mut groups_by_variant: [Vec<(StaticMesh, Vec<InstanceData>)>; 3] =
+        // Blend draws. Each bucket still carries its `casts_shadow` flag,
+        // sorted shadow-casting-first below so the shadow pass can draw a
+        // single contiguous sub-range per variant.
+        let mut groups_by_variant: [Vec<(bool, StaticMesh, Vec<InstanceData>)>; 3] =
             [Vec::new(), Vec::new(), Vec::new()];
-        for ((_, _, variant), value) in groups {
-            groups_by_variant[variant.index()].push(value);
+        for ((_, _, variant, casts_shadow), (static_mesh, group_instances)) in groups {
+            groups_by_variant[variant.index()].push((casts_shadow, static_mesh, group_instances));
         }
 
         let mut instances: Vec<InstanceData> = Vec::with_capacity(total_instances);
@@ -1020,9 +1507,24 @@ impl Renderer {
         // into `indirect_commands` — the ranges `Renderer::render`'s draw loop
         // issues one `cmd_draw_indexed_indirect` per.
         let mut variant_draw_ranges: [(u32, u32); 3] = [(0, 0); 3];
+        // Contiguous shadow-casting sub-ranges into the same
+        // `indirect_commands`/`instances` buffers — the shadow depth pass
+        // draws these (once per cascade) instead of uploading a separate set
+        // of instance/indirect buffers.
+        let mut shadow_draw_ranges: Vec<(u32, u32)> = Vec::new();
         for variant in PIPELINE_VARIANTS {
             let range_start = indirect_commands.len();
-            for (static_mesh, group_instances) in groups_by_variant[variant.index()].drain(..) {
+            let mut entries = groups_by_variant[variant.index()]
+                .drain(..)
+                .collect::<Vec<_>>();
+            // Shadow-casting entries first, so they land in one contiguous
+            // run at the start of this variant's range.
+            entries.sort_by_key(|(casts_shadow, _, _)| !casts_shadow);
+            let casting_count = entries
+                .iter()
+                .take_while(|(casts_shadow, _, _)| *casts_shadow)
+                .count();
+            for (_, static_mesh, group_instances) in entries {
                 if indirect_commands.len() >= MAX_MESH_DRAWS {
                     break;
                 }
@@ -1040,6 +1542,10 @@ impl Renderer {
             let range_end = indirect_commands.len();
             variant_draw_ranges[variant.index()] =
                 (range_start as u32, (range_end - range_start) as u32);
+            let actual_casting_count = casting_count.min(range_end - range_start);
+            if actual_casting_count > 0 {
+                shadow_draw_ranges.push((range_start as u32, actual_casting_count as u32));
+            }
         }
 
         // Gathered independently of the classic `Mesh` query above: each
@@ -1051,7 +1557,7 @@ impl Renderer {
         // and `meshlet_draws[i]` must stay index-aligned, since the draw loop
         // below addresses each draw's instance by flat index into the GPU
         // buffer written from `meshlet_instances`.
-        let mut meshlet_gather_by_variant: [Vec<(MeshletInstance, MeshletStaticMesh)>; 3] =
+        let mut meshlet_gather_by_variant: [Vec<(bool, MeshletInstance, MeshletStaticMesh)>; 3] =
             [Vec::new(), Vec::new(), Vec::new()];
         let mut meshlet_gather_count = 0usize;
         if self.meshlet_pipelines.is_some() {
@@ -1067,12 +1573,10 @@ impl Renderer {
                     .map(|override_| override_.0)
                     .unwrap_or(mesh.0.material_index);
                 let variant = resolve_variant(material_index);
-                let instance = MeshletInstance::from_model(
-                    transform.0,
-                    material_index,
-                    mesh.0.meshlet_offset,
-                );
-                meshlet_gather_by_variant[variant.index()].push((instance, mesh.0));
+                let casts_shadow = resolve_casts_shadow(material_index);
+                let instance =
+                    MeshletInstance::from_model(transform.0, material_index, mesh.0.meshlet_offset);
+                meshlet_gather_by_variant[variant.index()].push((casts_shadow, instance, mesh.0));
                 meshlet_gather_count += 1;
             }
         }
@@ -1081,26 +1585,50 @@ impl Renderer {
         // (first_draw_index, draw_count) per `PipelineVariant::index`, into
         // `meshlet_draws`/`meshlet_instances` — mirrors `variant_draw_ranges`.
         let mut meshlet_variant_ranges: [(u32, u32); 3] = [(0, 0); 3];
+        // Mirrors `shadow_draw_ranges` for the meshlet path.
+        let mut meshlet_shadow_draw_ranges: Vec<(u32, u32)> = Vec::new();
         for variant in PIPELINE_VARIANTS {
             let range_start = meshlet_draws.len();
-            for (instance, static_mesh) in meshlet_gather_by_variant[variant.index()].drain(..) {
+            let mut entries = meshlet_gather_by_variant[variant.index()]
+                .drain(..)
+                .collect::<Vec<_>>();
+            entries.sort_by_key(|(casts_shadow, _, _)| !casts_shadow);
+            let casting_count = entries
+                .iter()
+                .take_while(|(casts_shadow, _, _)| *casts_shadow)
+                .count();
+            for (_, instance, static_mesh) in entries {
                 meshlet_instances.push(instance);
                 meshlet_draws.push(static_mesh);
             }
             let range_end = meshlet_draws.len();
             meshlet_variant_ranges[variant.index()] =
                 (range_start as u32, (range_end - range_start) as u32);
+            if casting_count > 0 {
+                meshlet_shadow_draw_ranges.push((range_start as u32, casting_count as u32));
+            }
         }
 
         let aspect = extent.width as f32 / extent.height.max(1) as f32;
         let view_proj = camera.view_proj(aspect);
+        let light_direction = sun_direction(time_seconds);
         let frame_uniforms = FrameUniforms {
             view_proj: view_proj.to_cols_array(),
             camera_position: camera.position.to_array(),
             time_seconds,
             delta_seconds,
+            light_direction: light_direction.to_array(),
         };
         let material_count = materials.len().min(MAX_MATERIALS);
+
+        let shadow_moments_base = frame.frame_index * MAX_CASCADES;
+        let cascade_data = compute_cascades(
+            camera,
+            aspect,
+            light_direction,
+            |cascade| self.shadow_moments_bindless_handles[shadow_moments_base + cascade].index(),
+            self.shadow_sampler_handle.index(),
+        );
 
         unsafe {
             self.instance_buffers[frame.frame_index].write(bytemuck::cast_slice(&instances));
@@ -1116,6 +1644,7 @@ impl Renderer {
                 self.meshlet_instance_buffers[frame.frame_index]
                     .write(bytemuck::cast_slice(&meshlet_instances));
             }
+            self.cascade_buffers[frame.frame_index].write(bytemuck::bytes_of(&cascade_data));
         }
 
         unsafe {
@@ -1194,6 +1723,523 @@ impl Renderer {
                     depth_barrier,
                 ]),
             );
+
+            // Shadow cascades: for each of `MAX_CASCADES`, a depth-only pass
+            // (classic casters, then meshlet casters in their own render-pass
+            // instance — same Intel Arc constraint as the classic/meshlet
+            // color split below) writing VSM moments, followed by a
+            // horizontal-then-vertical Gaussian blur. All four cascades'
+            // moments targets end this section `SHADER_READ_ONLY_OPTIMAL`,
+            // ready for the classic/meshlet color passes further down to
+            // sample (see `geometry.slang`/`meshlet.slang`'s `sampleShadow`).
+            let shadow_viewport = vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: SHADOW_MAP_RESOLUTION as f32,
+                height: SHADOW_MAP_RESOLUTION as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            let shadow_scissor = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: SHADOW_MAP_RESOLUTION,
+                    height: SHADOW_MAP_RESOLUTION,
+                },
+            };
+            let shadow_depth_subresource_range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let depth_scratch_image = self.shadow_depth_scratch_images[frame.frame_index];
+            let depth_scratch_view = self.shadow_depth_scratch_views[frame.frame_index];
+            let blur_scratch_image = self.shadow_blur_scratch_images[frame.frame_index];
+            let blur_scratch_view = self.shadow_blur_scratch_views[frame.frame_index];
+            let blur_scratch_bindless_index =
+                self.shadow_blur_scratch_bindless_handles[frame.frame_index].index();
+            let shadow_sampler_index = self.shadow_sampler_handle.index();
+            let indirect_command_size = std::mem::size_of::<vk::DrawIndexedIndirectCommand>();
+            let shadow_gpu_context = ctx.gpu_context();
+            let shadow_static_vertex_buffer = ctx
+                .buffer_pool()
+                .get(shadow_gpu_context.vertex_buffer())
+                .expect("GpuContext vertex buffer handle is invalid")
+                .native
+                .0;
+            let shadow_static_index_buffer = ctx
+                .buffer_pool()
+                .get(shadow_gpu_context.index_buffer())
+                .expect("GpuContext index buffer handle is invalid")
+                .native
+                .0;
+
+            for cascade in 0..MAX_CASCADES {
+                let moments_image = self.shadow_moments_images[shadow_moments_base + cascade];
+                let moments_view = self.shadow_moments_views[shadow_moments_base + cascade];
+                let moments_bindless_index =
+                    self.shadow_moments_bindless_handles[shadow_moments_base + cascade].index();
+
+                // This cascade's moments target always starts undefined
+                // (one per cascade, written fresh every frame); the shared
+                // depth scratch starts undefined only on the first cascade,
+                // otherwise it's a same-layout reuse barrier (mirrors the
+                // classic/meshlet color pass's same-layout barrier below).
+                let moments_to_attachment = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                    .src_access_mask(vk::AccessFlags2::empty())
+                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .image(moments_image)
+                    .subresource_range(color_subresource_range());
+                let depth_scratch_barrier = if cascade == 0 {
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                        .src_access_mask(vk::AccessFlags2::empty())
+                        .dst_stage_mask(
+                            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        )
+                        .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                        .image(depth_scratch_image)
+                        .subresource_range(shadow_depth_subresource_range)
+                } else {
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(
+                            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        )
+                        .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                        .dst_stage_mask(
+                            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        )
+                        .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                        .old_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                        .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                        .image(depth_scratch_image)
+                        .subresource_range(shadow_depth_subresource_range)
+                };
+                device.cmd_pipeline_barrier2(
+                    command_buffer,
+                    &vk::DependencyInfo::default()
+                        .image_memory_barriers(&[moments_to_attachment, depth_scratch_barrier]),
+                );
+
+                // Cleared to (1.0, 1.0): the max possible depth, so texels
+                // never touched by a caster read back as "certainly not
+                // occluded" (`vsmShadowFactor`'s `currentDepth <= mean`
+                // early-out) rather than an arbitrary uninitialized value.
+                let moments_attachment = vk::RenderingAttachmentInfo::default()
+                    .image_view(moments_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue {
+                        color: vk::ClearColorValue {
+                            float32: [1.0, 1.0, 0.0, 0.0],
+                        },
+                    });
+                let shadow_depth_attachment = vk::RenderingAttachmentInfo::default()
+                    .image_view(depth_scratch_view)
+                    .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .clear_value(vk::ClearValue {
+                        depth_stencil: vk::ClearDepthStencilValue {
+                            depth: 1.0,
+                            stencil: 0,
+                        },
+                    });
+                let shadow_rendering_info = vk::RenderingInfo::default()
+                    .render_area(shadow_scissor)
+                    .layer_count(1)
+                    .color_attachments(std::slice::from_ref(&moments_attachment))
+                    .depth_attachment(&shadow_depth_attachment);
+                device.cmd_begin_rendering(command_buffer, &shadow_rendering_info);
+                device.cmd_bind_pipeline(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.shadow_pipeline,
+                );
+                ctx.bindless().bind(
+                    device,
+                    command_buffer,
+                    self.shadow_pipeline_layout,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    0,
+                );
+                device.cmd_set_cull_mode(command_buffer, vk::CullModeFlags::FRONT);
+                device.cmd_set_front_face(command_buffer, vk::FrontFace::COUNTER_CLOCKWISE);
+                device.cmd_set_primitive_topology(
+                    command_buffer,
+                    vk::PrimitiveTopology::TRIANGLE_LIST,
+                );
+                device.cmd_set_depth_test_enable(command_buffer, true);
+                device.cmd_set_depth_write_enable(command_buffer, true);
+                device.cmd_set_depth_compare_op(command_buffer, vk::CompareOp::LESS);
+                device.cmd_set_depth_bounds_test_enable(command_buffer, false);
+                device.cmd_set_stencil_test_enable(command_buffer, false);
+                device.cmd_set_depth_bias_enable(command_buffer, false);
+                device.cmd_set_primitive_restart_enable(command_buffer, false);
+                device.cmd_set_rasterizer_discard_enable(command_buffer, false);
+                device.cmd_set_viewport(command_buffer, 0, std::slice::from_ref(&shadow_viewport));
+                device.cmd_set_scissor(command_buffer, 0, std::slice::from_ref(&shadow_scissor));
+
+                let shadow_push_constants = ShadowPushConstants {
+                    light_view_proj: cascade_data.light_view_proj[cascade],
+                    materials: self.material_addresses[frame.frame_index],
+                    instances: self.instance_addresses[frame.frame_index],
+                };
+                device.cmd_push_constants(
+                    command_buffer,
+                    self.shadow_pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytemuck::bytes_of(&shadow_push_constants),
+                );
+                device.cmd_bind_vertex_buffers(
+                    command_buffer,
+                    0,
+                    &[shadow_static_vertex_buffer],
+                    &[0],
+                );
+                device.cmd_bind_index_buffer(
+                    command_buffer,
+                    shadow_static_index_buffer,
+                    0,
+                    vk::IndexType::UINT16,
+                );
+                for &(first_command, command_count) in &shadow_draw_ranges {
+                    device.cmd_draw_indexed_indirect(
+                        command_buffer,
+                        self.indirect_buffers[frame.frame_index].buffer,
+                        first_command as u64 * indirect_command_size as u64,
+                        command_count,
+                        indirect_command_size as u32,
+                    );
+                }
+                device.cmd_end_rendering(command_buffer);
+
+                if let (Some(shadow_meshlet_pipeline), Some(shadow_meshlet_pipeline_layout)) = (
+                    self.shadow_meshlet_pipeline,
+                    self.shadow_meshlet_pipeline_layout,
+                ) {
+                    if !meshlet_shadow_draw_ranges.is_empty() {
+                        // Same-layout reuse barrier for the depth scratch,
+                        // and for the moments target (STORE'd above, LOAD'd
+                        // here) — mirrors the classic/meshlet color pass's
+                        // barrier further down, same Intel Arc reasoning.
+                        let moments_reuse = vk::ImageMemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                            .dst_access_mask(
+                                vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                                    | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                            )
+                            .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                            .image(moments_image)
+                            .subresource_range(color_subresource_range());
+                        let depth_scratch_reuse = vk::ImageMemoryBarrier2::default()
+                            .src_stage_mask(
+                                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                            )
+                            .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                            .dst_stage_mask(
+                                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                            )
+                            .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                            .old_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                            .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                            .image(depth_scratch_image)
+                            .subresource_range(shadow_depth_subresource_range);
+                        device.cmd_pipeline_barrier2(
+                            command_buffer,
+                            &vk::DependencyInfo::default()
+                                .image_memory_barriers(&[moments_reuse, depth_scratch_reuse]),
+                        );
+
+                        let meshlet_moments_attachment = vk::RenderingAttachmentInfo::default()
+                            .image_view(moments_view)
+                            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                            .load_op(vk::AttachmentLoadOp::LOAD)
+                            .store_op(vk::AttachmentStoreOp::STORE);
+                        let meshlet_shadow_depth_attachment =
+                            vk::RenderingAttachmentInfo::default()
+                                .image_view(depth_scratch_view)
+                                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                                .load_op(vk::AttachmentLoadOp::LOAD)
+                                .store_op(vk::AttachmentStoreOp::DONT_CARE);
+                        let meshlet_shadow_rendering_info = vk::RenderingInfo::default()
+                            .render_area(shadow_scissor)
+                            .layer_count(1)
+                            .color_attachments(std::slice::from_ref(&meshlet_moments_attachment))
+                            .depth_attachment(&meshlet_shadow_depth_attachment);
+                        device.cmd_begin_rendering(command_buffer, &meshlet_shadow_rendering_info);
+
+                        let mesh_shader = ctx.mesh_shader().expect(
+                            "shadow_meshlet_pipeline is only Some when mesh_shader is supported",
+                        );
+                        let buffer_pool = ctx.buffer_pool();
+                        let vertex_address = buffer_device_address(
+                            device,
+                            buffer_pool,
+                            shadow_gpu_context.vertex_buffer(),
+                        );
+                        let meshlet_address = buffer_device_address(
+                            device,
+                            buffer_pool,
+                            shadow_gpu_context.meshlet_buffer(),
+                        );
+                        let meshlet_vertex_address = buffer_device_address(
+                            device,
+                            buffer_pool,
+                            shadow_gpu_context.meshlet_vertex_buffer(),
+                        );
+                        let meshlet_triangle_address = buffer_device_address(
+                            device,
+                            buffer_pool,
+                            shadow_gpu_context.meshlet_triangle_buffer(),
+                        );
+                        let instance_stride =
+                            std::mem::size_of::<MeshletInstance>() as vk::DeviceAddress;
+                        let instance_base_address =
+                            self.meshlet_instance_addresses[frame.frame_index];
+
+                        device.cmd_bind_pipeline(
+                            command_buffer,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            shadow_meshlet_pipeline,
+                        );
+                        ctx.bindless().bind(
+                            device,
+                            command_buffer,
+                            shadow_meshlet_pipeline_layout,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            0,
+                        );
+                        device.cmd_set_cull_mode(command_buffer, vk::CullModeFlags::BACK);
+                        device.cmd_set_front_face(command_buffer, vk::FrontFace::COUNTER_CLOCKWISE);
+                        device.cmd_set_depth_test_enable(command_buffer, true);
+                        device.cmd_set_depth_write_enable(command_buffer, true);
+                        device.cmd_set_depth_compare_op(command_buffer, vk::CompareOp::LESS);
+                        device.cmd_set_depth_bounds_test_enable(command_buffer, false);
+                        device.cmd_set_stencil_test_enable(command_buffer, false);
+                        device.cmd_set_depth_bias_enable(command_buffer, false);
+                        device.cmd_set_rasterizer_discard_enable(command_buffer, false);
+                        device.cmd_set_viewport(
+                            command_buffer,
+                            0,
+                            std::slice::from_ref(&shadow_viewport),
+                        );
+                        device.cmd_set_scissor(
+                            command_buffer,
+                            0,
+                            std::slice::from_ref(&shadow_scissor),
+                        );
+
+                        for &(first_draw, draw_count) in &meshlet_shadow_draw_ranges {
+                            for i in first_draw..first_draw + draw_count {
+                                let mesh = &meshlet_draws[i as usize];
+                                let push_constants = ShadowMeshletPushConstants {
+                                    light_view_proj: cascade_data.light_view_proj[cascade],
+                                    materials: self.material_addresses[frame.frame_index],
+                                    vertices: vertex_address,
+                                    meshlets: meshlet_address,
+                                    meshlet_vertices: meshlet_vertex_address,
+                                    meshlet_triangles: meshlet_triangle_address,
+                                    instance: instance_base_address
+                                        + i as vk::DeviceAddress * instance_stride,
+                                };
+                                device.cmd_push_constants(
+                                    command_buffer,
+                                    shadow_meshlet_pipeline_layout,
+                                    vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT,
+                                    0,
+                                    bytemuck::bytes_of(&push_constants),
+                                );
+                                mesh_shader.cmd_draw_mesh_tasks(
+                                    command_buffer,
+                                    mesh.meshlet_count,
+                                    1,
+                                    1,
+                                );
+                            }
+                        }
+                        device.cmd_end_rendering(command_buffer);
+                    }
+                }
+
+                // Blur horizontal: moments (this cascade) -> blur scratch.
+                let moments_to_read = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_READ)
+                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image(moments_image)
+                    .subresource_range(color_subresource_range());
+                let blur_scratch_to_attachment = if cascade == 0 {
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                        .src_access_mask(vk::AccessFlags2::empty())
+                        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                        .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .image(blur_scratch_image)
+                        .subresource_range(color_subresource_range())
+                } else {
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                        .src_access_mask(vk::AccessFlags2::SHADER_READ)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                        .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                        .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .image(blur_scratch_image)
+                        .subresource_range(color_subresource_range())
+                };
+                device.cmd_pipeline_barrier2(
+                    command_buffer,
+                    &vk::DependencyInfo::default()
+                        .image_memory_barriers(&[moments_to_read, blur_scratch_to_attachment]),
+                );
+
+                let blur_h_attachment = vk::RenderingAttachmentInfo::default()
+                    .image_view(blur_scratch_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .store_op(vk::AttachmentStoreOp::STORE);
+                let blur_h_rendering_info = vk::RenderingInfo::default()
+                    .render_area(shadow_scissor)
+                    .layer_count(1)
+                    .color_attachments(std::slice::from_ref(&blur_h_attachment));
+                device.cmd_begin_rendering(command_buffer, &blur_h_rendering_info);
+                device.cmd_bind_pipeline(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.blur_pipeline,
+                );
+                ctx.bindless().bind(
+                    device,
+                    command_buffer,
+                    self.blur_pipeline_layout,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    0,
+                );
+                device.cmd_set_viewport(command_buffer, 0, std::slice::from_ref(&shadow_viewport));
+                device.cmd_set_scissor(command_buffer, 0, std::slice::from_ref(&shadow_scissor));
+                let blur_h_push_constants = BlurPushConstants {
+                    source_index: moments_bindless_index,
+                    sampler_index: shadow_sampler_index,
+                    texel_step: [1.0 / SHADOW_MAP_RESOLUTION as f32, 0.0],
+                };
+                device.cmd_push_constants(
+                    command_buffer,
+                    self.blur_pipeline_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytemuck::bytes_of(&blur_h_push_constants),
+                );
+                device.cmd_draw(command_buffer, FULLSCREEN_TRIANGLE_VERTEX_COUNT, 1, 0, 0);
+                device.cmd_end_rendering(command_buffer);
+
+                // Blur vertical: blur scratch -> moments (this cascade),
+                // fully overwritten (`DONT_CARE` load) with the final
+                // blurred result the color passes will sample.
+                let blur_scratch_to_read = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_READ)
+                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image(blur_scratch_image)
+                    .subresource_range(color_subresource_range());
+                let moments_to_attachment_again = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .src_access_mask(vk::AccessFlags2::SHADER_READ)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .image(moments_image)
+                    .subresource_range(color_subresource_range());
+                device.cmd_pipeline_barrier2(
+                    command_buffer,
+                    &vk::DependencyInfo::default().image_memory_barriers(&[
+                        blur_scratch_to_read,
+                        moments_to_attachment_again,
+                    ]),
+                );
+
+                let blur_v_attachment = vk::RenderingAttachmentInfo::default()
+                    .image_view(moments_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .store_op(vk::AttachmentStoreOp::STORE);
+                let blur_v_rendering_info = vk::RenderingInfo::default()
+                    .render_area(shadow_scissor)
+                    .layer_count(1)
+                    .color_attachments(std::slice::from_ref(&blur_v_attachment));
+                device.cmd_begin_rendering(command_buffer, &blur_v_rendering_info);
+                device.cmd_bind_pipeline(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.blur_pipeline,
+                );
+                ctx.bindless().bind(
+                    device,
+                    command_buffer,
+                    self.blur_pipeline_layout,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    0,
+                );
+                device.cmd_set_viewport(command_buffer, 0, std::slice::from_ref(&shadow_viewport));
+                device.cmd_set_scissor(command_buffer, 0, std::slice::from_ref(&shadow_scissor));
+                let blur_v_push_constants = BlurPushConstants {
+                    source_index: blur_scratch_bindless_index,
+                    sampler_index: shadow_sampler_index,
+                    texel_step: [0.0, 1.0 / SHADOW_MAP_RESOLUTION as f32],
+                };
+                device.cmd_push_constants(
+                    command_buffer,
+                    self.blur_pipeline_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytemuck::bytes_of(&blur_v_push_constants),
+                );
+                device.cmd_draw(command_buffer, FULLSCREEN_TRIANGLE_VERTEX_COUNT, 1, 0, 0);
+                device.cmd_end_rendering(command_buffer);
+
+                // Ready for the classic/meshlet color passes to sample.
+                let moments_to_shader_read = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_READ)
+                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image(moments_image)
+                    .subresource_range(color_subresource_range());
+                device.cmd_pipeline_barrier2(
+                    command_buffer,
+                    &vk::DependencyInfo::default()
+                        .image_memory_barriers(std::slice::from_ref(&moments_to_shader_read)),
+                );
+            }
 
             // Split into two dynamic-rendering instances (classic, then
             // meshlet) rather than one shared pass: on this project's Intel
@@ -1303,6 +2349,7 @@ impl Renderer {
                 frame: self.frame_uniform_addresses[frame.frame_index],
                 materials: self.material_addresses[frame.frame_index],
                 instances: self.instance_addresses[frame.frame_index],
+                cascades: self.cascade_addresses[frame.frame_index],
             };
             device.cmd_push_constants(
                 command_buffer,
@@ -1351,10 +2398,8 @@ impl Renderer {
                     vk::PipelineBindPoint::GRAPHICS,
                     self.pipelines[variant.index()],
                 );
-                device.cmd_set_depth_write_enable(
-                    command_buffer,
-                    variant != PipelineVariant::Blend,
-                );
+                device
+                    .cmd_set_depth_write_enable(command_buffer, variant != PipelineVariant::Blend);
                 device.cmd_draw_indexed_indirect(
                     command_buffer,
                     self.indirect_buffers[frame.frame_index].buffer,
@@ -1476,6 +2521,13 @@ impl Renderer {
                         vk::PipelineBindPoint::GRAPHICS,
                         meshlet_pipelines[PipelineVariant::Opaque.index()],
                     );
+                    ctx.bindless().bind(
+                        device,
+                        command_buffer,
+                        meshlet_pipeline_layout,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        0,
+                    );
                     device.cmd_set_cull_mode(command_buffer, vk::CullModeFlags::BACK);
                     device.cmd_set_front_face(command_buffer, vk::FrontFace::COUNTER_CLOCKWISE);
                     device.cmd_set_depth_test_enable(command_buffer, true);
@@ -1519,6 +2571,7 @@ impl Renderer {
                                 meshlet_triangles: meshlet_triangle_address,
                                 instance: instance_base_address
                                     + i as vk::DeviceAddress * instance_stride,
+                                cascades: self.cascade_addresses[frame.frame_index],
                             };
                             device.cmd_push_constants(
                                 command_buffer,
@@ -1714,7 +2767,14 @@ impl Renderer {
         for &handle in &self.hdr_resolve_bindless_handles {
             ctx.unregister_external_image_view(handle);
         }
+        for &handle in &self.shadow_moments_bindless_handles {
+            ctx.unregister_external_image_view(handle);
+        }
+        for &handle in &self.shadow_blur_scratch_bindless_handles {
+            ctx.unregister_external_image_view(handle);
+        }
         ctx.destroy_sampler(self.tonemap_sampler_handle);
+        ctx.destroy_sampler(self.shadow_sampler_handle);
 
         let device = ctx.device();
         let allocator = ctx.allocator();
@@ -1739,6 +2799,40 @@ impl Renderer {
             for buffer in &mut self.meshlet_instance_buffers {
                 buffer.destroy(allocator);
             }
+            for buffer in &mut self.cascade_buffers {
+                buffer.destroy(allocator);
+            }
+
+            for i in 0..self.shadow_moments_images.len() {
+                device.destroy_image_view(self.shadow_moments_views[i], None);
+                allocator.destroy_image(
+                    self.shadow_moments_images[i],
+                    &mut self.shadow_moments_allocations[i],
+                );
+            }
+            for i in 0..MAX_FRAMES_IN_FLIGHT {
+                device.destroy_image_view(self.shadow_blur_scratch_views[i], None);
+                allocator.destroy_image(
+                    self.shadow_blur_scratch_images[i],
+                    &mut self.shadow_blur_scratch_allocations[i],
+                );
+                device.destroy_image_view(self.shadow_depth_scratch_views[i], None);
+                allocator.destroy_image(
+                    self.shadow_depth_scratch_images[i],
+                    &mut self.shadow_depth_scratch_allocations[i],
+                );
+            }
+
+            device.destroy_pipeline(self.shadow_pipeline, None);
+            device.destroy_pipeline_layout(self.shadow_pipeline_layout, None);
+            if let Some(pipeline) = self.shadow_meshlet_pipeline {
+                device.destroy_pipeline(pipeline, None);
+            }
+            if let Some(layout) = self.shadow_meshlet_pipeline_layout {
+                device.destroy_pipeline_layout(layout, None);
+            }
+            device.destroy_pipeline(self.blur_pipeline, None);
+            device.destroy_pipeline_layout(self.blur_pipeline_layout, None);
 
             if let Some(pipelines) = self.meshlet_pipelines {
                 for pipeline in pipelines {
@@ -1827,8 +2921,9 @@ fn compile_shaders_with_capabilities(
         .profile(global_session.find_profile("glsl_450"));
 
     let search_path = std::ffi::CString::new(SHADER_SEARCH_DIR).unwrap();
+    let include_search_path = std::ffi::CString::new(SHADER_INCLUDE_DIR).unwrap();
     let targets = [target_desc];
-    let search_paths = [search_path.as_ptr()];
+    let search_paths = [search_path.as_ptr(), include_search_path.as_ptr()];
 
     let session_desc = shader_slang::SessionDesc::default()
         .targets(&targets)
@@ -2151,13 +3246,379 @@ fn create_pipeline_variants(
     Ok(pipelines)
 }
 
-fn create_meshlet_pipeline_layout(device: &ash::Device) -> Result<vk::PipelineLayout, DeviceError> {
+/// `bindless_layout` becomes set 0 — `shadow.slang`'s fragment stage needs
+/// it for `Mask`/`Blend` casters' alpha-test sampling.
+fn create_shadow_pipeline_layout(
+    device: &ash::Device,
+    bindless_layout: vk::DescriptorSetLayout,
+) -> Result<vk::PipelineLayout, DeviceError> {
+    let push_constant_range = vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+        .offset(0)
+        .size(std::mem::size_of::<ShadowPushConstants>() as u32);
+    let create_info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(std::slice::from_ref(&bindless_layout))
+        .push_constant_ranges(std::slice::from_ref(&push_constant_range));
+    unsafe { device.create_pipeline_layout(&create_info, None) }
+        .map_err(DeviceError::PipelineCreation)
+}
+
+/// Builds the classic shadow depth pass's pipeline: vertex+fragment stages
+/// (same `Vertex` binding/attributes as `create_pipeline`), writing VSM
+/// moments into a `SHADOW_MOMENTS_FORMAT` color attachment with a real
+/// depth attachment for standard (non-reversed — the light's orthographic
+/// projection outputs near-to-0/far-to-1, unlike the camera's reverse-Z
+/// perspective) depth testing. No blending, no alpha-to-coverage: a single
+/// pipeline handles every alpha mode uniformly via the fragment shader's own
+/// `discard` (see `shadow.slang`).
+fn create_shadow_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    vertex_spirv: &[u8],
+    fragment_spirv: &[u8],
+) -> Result<vk::Pipeline, DeviceError> {
+    let entry_point_name_vs = std::ffi::CString::new(SPIRV_ENTRY_POINT_NAME).unwrap();
+    let entry_point_name_fs = std::ffi::CString::new(SPIRV_ENTRY_POINT_NAME).unwrap();
+
+    let vertex_words = spirv_to_words(vertex_spirv);
+    let fragment_words = spirv_to_words(fragment_spirv);
+    let mut vertex_module_info = vk::ShaderModuleCreateInfo::default().code(&vertex_words);
+    let mut fragment_module_info = vk::ShaderModuleCreateInfo::default().code(&fragment_words);
+
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vk::ShaderModule::null())
+            .name(&entry_point_name_vs)
+            .push_next(&mut vertex_module_info),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(vk::ShaderModule::null())
+            .name(&entry_point_name_fs)
+            .push_next(&mut fragment_module_info),
+    ];
+
+    let vertex_binding_size = std::mem::size_of::<Vertex>() as u32;
+    let bindings = [vk::VertexInputBindingDescription {
+        binding: 0,
+        stride: vertex_binding_size,
+        input_rate: vk::VertexInputRate::VERTEX,
+    }];
+    let attributes = [
+        vk::VertexInputAttributeDescription {
+            location: 0,
+            binding: 0,
+            format: vk::Format::R32G32B32_SFLOAT,
+            offset: 0,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 1,
+            binding: 0,
+            format: vk::Format::R32G32B32_SFLOAT,
+            offset: std::mem::size_of::<[f32; 3]>() as u32,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 2,
+            binding: 0,
+            format: vk::Format::R32G32_SFLOAT,
+            offset: 2 * std::mem::size_of::<[f32; 3]>() as u32,
+        },
+    ];
+    let vertex_input_state = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&bindings)
+        .vertex_attribute_descriptions(&attributes);
+
+    let input_assembly_state = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rasterization_state = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::BACK)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisample_state = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth_stencil_state = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::LESS);
+    let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA);
+    let color_blend_state = vk::PipelineColorBlendStateCreateInfo::default()
+        .attachments(std::slice::from_ref(&color_blend_attachment));
+
+    let dynamic_states = [
+        vk::DynamicState::VIEWPORT,
+        vk::DynamicState::SCISSOR,
+        vk::DynamicState::CULL_MODE,
+        vk::DynamicState::FRONT_FACE,
+        vk::DynamicState::PRIMITIVE_TOPOLOGY,
+        vk::DynamicState::DEPTH_TEST_ENABLE,
+        vk::DynamicState::DEPTH_WRITE_ENABLE,
+        vk::DynamicState::DEPTH_COMPARE_OP,
+        vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE,
+        vk::DynamicState::STENCIL_TEST_ENABLE,
+        vk::DynamicState::DEPTH_BIAS_ENABLE,
+        vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
+        vk::DynamicState::RASTERIZER_DISCARD_ENABLE,
+    ];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+    let color_formats = [SHADOW_MOMENTS_FORMAT];
+    let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&color_formats)
+        .depth_attachment_format(DEPTH_FORMAT);
+
+    let create_info = vk::GraphicsPipelineCreateInfo::default()
+        .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
+        .stages(&stages)
+        .vertex_input_state(&vertex_input_state)
+        .input_assembly_state(&input_assembly_state)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&rasterization_state)
+        .multisample_state(&multisample_state)
+        .depth_stencil_state(&depth_stencil_state)
+        .color_blend_state(&color_blend_state)
+        .dynamic_state(&dynamic_state)
+        .layout(layout)
+        .push_next(&mut rendering_info);
+
+    let pipelines = unsafe {
+        device.create_graphics_pipelines(
+            vk::PipelineCache::null(),
+            std::slice::from_ref(&create_info),
+            None,
+        )
+    }
+    .map_err(|(_, e)| DeviceError::PipelineCreation(e))?;
+
+    Ok(pipelines[0])
+}
+
+fn create_shadow_meshlet_pipeline_layout(
+    device: &ash::Device,
+    bindless_layout: vk::DescriptorSetLayout,
+) -> Result<vk::PipelineLayout, DeviceError> {
+    let push_constant_range = vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT)
+        .offset(0)
+        .size(std::mem::size_of::<ShadowMeshletPushConstants>() as u32);
+    let create_info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(std::slice::from_ref(&bindless_layout))
+        .push_constant_ranges(std::slice::from_ref(&push_constant_range));
+    unsafe { device.create_pipeline_layout(&create_info, None) }
+        .map_err(DeviceError::PipelineCreation)
+}
+
+/// Mirrors `create_shadow_pipeline`, but mesh+fragment stages like
+/// `create_meshlet_pipeline` (no vertex input state).
+fn create_shadow_meshlet_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    mesh_spirv: &[u8],
+    fragment_spirv: &[u8],
+) -> Result<vk::Pipeline, DeviceError> {
+    let entry_point_name = std::ffi::CString::new(SPIRV_ENTRY_POINT_NAME).unwrap();
+    let mesh_words = spirv_to_words(mesh_spirv);
+    let fragment_words = spirv_to_words(fragment_spirv);
+    let mut mesh_module_info = vk::ShaderModuleCreateInfo::default().code(&mesh_words);
+    let mut fragment_module_info = vk::ShaderModuleCreateInfo::default().code(&fragment_words);
+
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::MESH_EXT)
+            .module(vk::ShaderModule::null())
+            .name(&entry_point_name)
+            .push_next(&mut mesh_module_info),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(vk::ShaderModule::null())
+            .name(&entry_point_name)
+            .push_next(&mut fragment_module_info),
+    ];
+
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rasterization_state = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::BACK)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisample_state = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth_stencil_state = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::LESS);
+    let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA);
+    let color_blend_state = vk::PipelineColorBlendStateCreateInfo::default()
+        .attachments(std::slice::from_ref(&color_blend_attachment));
+
+    let dynamic_states = [
+        vk::DynamicState::VIEWPORT,
+        vk::DynamicState::SCISSOR,
+        vk::DynamicState::CULL_MODE,
+        vk::DynamicState::FRONT_FACE,
+        vk::DynamicState::DEPTH_TEST_ENABLE,
+        vk::DynamicState::DEPTH_WRITE_ENABLE,
+        vk::DynamicState::DEPTH_COMPARE_OP,
+        vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE,
+        vk::DynamicState::STENCIL_TEST_ENABLE,
+        vk::DynamicState::DEPTH_BIAS_ENABLE,
+        vk::DynamicState::RASTERIZER_DISCARD_ENABLE,
+    ];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+    let color_formats = [SHADOW_MOMENTS_FORMAT];
+    let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&color_formats)
+        .depth_attachment_format(DEPTH_FORMAT);
+
+    let create_info = vk::GraphicsPipelineCreateInfo::default()
+        .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
+        .stages(&stages)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&rasterization_state)
+        .multisample_state(&multisample_state)
+        .depth_stencil_state(&depth_stencil_state)
+        .color_blend_state(&color_blend_state)
+        .dynamic_state(&dynamic_state)
+        .layout(layout)
+        .push_next(&mut rendering_info);
+
+    let pipelines = unsafe {
+        device.create_graphics_pipelines(
+            vk::PipelineCache::null(),
+            std::slice::from_ref(&create_info),
+            None,
+        )
+    }
+    .map_err(|(_, e)| DeviceError::PipelineCreation(e))?;
+
+    Ok(pipelines[0])
+}
+
+fn create_blur_pipeline_layout(
+    device: &ash::Device,
+    bindless_layout: vk::DescriptorSetLayout,
+) -> Result<vk::PipelineLayout, DeviceError> {
+    let push_constant_range = vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+        .offset(0)
+        .size(std::mem::size_of::<BlurPushConstants>() as u32);
+    let create_info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(std::slice::from_ref(&bindless_layout))
+        .push_constant_ranges(std::slice::from_ref(&push_constant_range));
+    unsafe { device.create_pipeline_layout(&create_info, None) }
+        .map_err(DeviceError::PipelineCreation)
+}
+
+/// Mirrors `create_tonemap_pipeline` exactly (fullscreen triangle, no depth,
+/// no MSAA), writing `SHADOW_MOMENTS_FORMAT` instead of the swapchain's LDR
+/// format.
+fn create_blur_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    vertex_spirv: &[u8],
+    fragment_spirv: &[u8],
+) -> Result<vk::Pipeline, DeviceError> {
+    let entry_point_name_vs = std::ffi::CString::new(SPIRV_ENTRY_POINT_NAME).unwrap();
+    let entry_point_name_fs = std::ffi::CString::new(SPIRV_ENTRY_POINT_NAME).unwrap();
+
+    let vertex_words = spirv_to_words(vertex_spirv);
+    let fragment_words = spirv_to_words(fragment_spirv);
+    let mut vertex_module_info = vk::ShaderModuleCreateInfo::default().code(&vertex_words);
+    let mut fragment_module_info = vk::ShaderModuleCreateInfo::default().code(&fragment_words);
+
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vk::ShaderModule::null())
+            .name(&entry_point_name_vs)
+            .push_next(&mut vertex_module_info),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(vk::ShaderModule::null())
+            .name(&entry_point_name_fs)
+            .push_next(&mut fragment_module_info),
+    ];
+
+    let vertex_input_state = vk::PipelineVertexInputStateCreateInfo::default();
+    let input_assembly_state = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rasterization_state = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisample_state = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth_stencil_state = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(false)
+        .depth_write_enable(false);
+    let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA);
+    let color_blend_state = vk::PipelineColorBlendStateCreateInfo::default()
+        .attachments(std::slice::from_ref(&color_blend_attachment));
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+    let color_formats = [SHADOW_MOMENTS_FORMAT];
+    let mut rendering_info =
+        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
+
+    let create_info = vk::GraphicsPipelineCreateInfo::default()
+        .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
+        .stages(&stages)
+        .vertex_input_state(&vertex_input_state)
+        .input_assembly_state(&input_assembly_state)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&rasterization_state)
+        .multisample_state(&multisample_state)
+        .depth_stencil_state(&depth_stencil_state)
+        .color_blend_state(&color_blend_state)
+        .dynamic_state(&dynamic_state)
+        .layout(layout)
+        .push_next(&mut rendering_info);
+
+    let pipelines = unsafe {
+        device.create_graphics_pipelines(
+            vk::PipelineCache::null(),
+            std::slice::from_ref(&create_info),
+            None,
+        )
+    }
+    .map_err(|(_, e)| DeviceError::PipelineCreation(e))?;
+
+    Ok(pipelines[0])
+}
+
+/// `bindless_layout` becomes set 0, same convention as
+/// `create_pipeline_layout` — needed now that `meshlet.slang`'s fragment
+/// stage reads the shadow cascades' bindless `SampledImage2D`/`Sampler`
+/// slots (`gTextures[]`/`gSamplers[]`) for shadow receiving, where
+/// previously this pipeline read no bindless resources at all.
+fn create_meshlet_pipeline_layout(
+    device: &ash::Device,
+    bindless_layout: vk::DescriptorSetLayout,
+) -> Result<vk::PipelineLayout, DeviceError> {
     let push_constant_range = vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT)
         .offset(0)
         .size(MESHLET_PUSH_CONSTANT_SIZE);
 
     let create_info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(std::slice::from_ref(&bindless_layout))
         .push_constant_ranges(std::slice::from_ref(&push_constant_range));
 
     unsafe { device.create_pipeline_layout(&create_info, None) }
@@ -2254,6 +3715,7 @@ fn create_meshlet_pipeline(
         .depth_attachment_format(DEPTH_FORMAT);
 
     let create_info = vk::GraphicsPipelineCreateInfo::default()
+        .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
         .stages(&stages)
         .viewport_state(&viewport_state)
         .rasterization_state(&rasterization_state)
@@ -2449,6 +3911,55 @@ fn create_hdr_resolve_target(
     Ok((image, allocation, view))
 }
 
+/// VSM moments `(depth, depth²)` target — RG32F for enough precision that
+/// squaring depth (variance = E[x²] - E[x]²) doesn't band. Like
+/// `create_hdr_resolve_target`, real (non-transient) memory: sampled by the
+/// blur passes and then the main classic/meshlet passes, both later render-
+/// pass instances. Used for both the persistent per-cascade moments targets
+/// and the shared blur ping-pong scratch target (see `Renderer`'s doc
+/// comments on `shadow_moments_images`/`shadow_blur_scratch_images`).
+const SHADOW_MOMENTS_FORMAT: vk::Format = vk::Format::R32G32_SFLOAT;
+
+fn create_shadow_moments_target(
+    device: &ash::Device,
+    allocator: &vk_mem::Allocator,
+    extent: vk::Extent2D,
+) -> Result<(vk::Image, vk_mem::Allocation, vk::ImageView), DeviceError> {
+    let image_info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(SHADOW_MOMENTS_FORMAT)
+        .extent(vk::Extent3D {
+            width: extent.width,
+            height: extent.height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+
+    let alloc_info = vk_mem::AllocationCreateInfo {
+        usage: vk_mem::MemoryUsage::AutoPreferDevice,
+        ..Default::default()
+    };
+
+    let (image, allocation) = unsafe { allocator.create_image(&image_info, &alloc_info) }
+        .map_err(DeviceError::ResourceAllocation)?;
+
+    let view_info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_2D)
+        .format(SHADOW_MOMENTS_FORMAT)
+        .subresource_range(color_subresource_range());
+    let view = unsafe { device.create_image_view(&view_info, None) }
+        .map_err(DeviceError::PipelineCreation)?;
+
+    Ok((image, allocation, view))
+}
+
 /// The tonemap pass's sampler: `NEAREST` (a 1:1 fullscreen resolve read, not
 /// a minified/magnified texture sample) and `CLAMP_TO_EDGE` (no wraparound at
 /// the screen border). Registered once, into the bindless `Sampler` binding,
@@ -2457,6 +3968,19 @@ fn tonemap_sampler_info() -> vk::SamplerCreateInfo<'static> {
     vk::SamplerCreateInfo::default()
         .mag_filter(vk::Filter::NEAREST)
         .min_filter(vk::Filter::NEAREST)
+        .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+}
+
+/// `LINEAR` (bilinear helps VSM smoothness, stacked with the separable blur)
+/// / `CLAMP_TO_EDGE` (a fragment just outside a cascade's fitted frustum
+/// slice must not wrap around to the opposite edge).
+fn shadow_sampler_info() -> vk::SamplerCreateInfo<'static> {
+    vk::SamplerCreateInfo::default()
+        .mag_filter(vk::Filter::LINEAR)
+        .min_filter(vk::Filter::LINEAR)
         .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
         .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)

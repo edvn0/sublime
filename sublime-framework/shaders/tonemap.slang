@@ -13,27 +13,16 @@
 // per-pass descriptor set, and read here via a push-constant index instead
 // of a fixed binding.
 
-struct VertexOutput
-{
-    float4 clipPosition : SV_Position;
-    float2 uv : TEXCOORD;
-};
+import fullscreen;
+import bindless;
+
+typedef FullscreenVertex VertexOutput;
 
 [shader("vertex")]
 VertexOutput vertexMain(uint vertexIndex : SV_VertexID)
 {
-    float2 uv = float2((vertexIndex << 1) & 2, vertexIndex & 2);
-
-    VertexOutput output;
-    output.uv = uv;
-    output.clipPosition = float4(uv * 2.0 - 1.0, 0.0, 1.0);
-    return output;
+    return fullscreenTriangle(vertexIndex);
 }
-
-[[vk::binding(0, 0)]]
-Texture2D<float4> gTextures[];
-[[vk::binding(3, 0)]]
-SamplerState gSamplers[];
 
 struct PushConstants
 {
